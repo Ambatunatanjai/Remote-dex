@@ -104,13 +104,16 @@ Assert-True "SESSION minutes clamped to 60 min floor" ((Resolve-SessionMinutes -
 Assert-Throws "non-numeric SESSION minutes throws a clear error" { $null = Resolve-SessionMinutes -Value "abc" }
 Assert-Throws "short password rejected" { Test-StrongPassword -Password "short" }
 Assert-Throws "single-class password rejected" { Test-StrongPassword -Password "alllowercase12" }
+# Runtime-generated fixture (no credential literal in the repo): satisfies
+# every character class and the length rule by construction.
+$strongPw = "Aa1!" + [guid]::NewGuid().ToString("N").Substring(0, 16)
 $strongOk = $true
-try { Test-StrongPassword -Password "Str0ng!Passw0rd" } catch { $strongOk = $false }
+try { Test-StrongPassword -Password $strongPw } catch { $strongOk = $false }
 Assert-True "strong password accepted" $strongOk
 
-$env:RDP_PASSWORD = "Str0ng!Passw0rd"
-$protected = Protect-LogText -Text "the password is Str0ng!Passw0rd ok" -SecretValues @("Str0ng!Passw0rd")
-Assert-True "Protect-LogText redacts secrets" ($protected -notmatch "Str0ng")
+$env:RDP_PASSWORD = $strongPw
+$protected = Protect-LogText -Text "the password is $strongPw ok" -SecretValues @($strongPw)
+Assert-True "Protect-LogText redacts secrets" ($protected -notmatch "Aa1!")
 [Environment]::SetEnvironmentVariable("RDP_PASSWORD", $null, "Process")
 
 Write-Host "== 5. Backup / restore round-trip =="
