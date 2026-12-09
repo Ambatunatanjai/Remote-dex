@@ -9,8 +9,10 @@
   Changes versus the original script (see CHANGELOG.md):
     * The desktop account password is validated, NLA is enforced
       (UserAuthentication = 1; the original disabled it), and the RDP
-      firewall rule is scoped to RDP_ALLOWED_CIDR instead of the whole
-      Internet when a CIDR is supplied.
+      firewall follows access-policy.ps1: Tailscale CGNAT range only when
+      Tailscale is on, a private CIDR only when explicitly configured,
+      otherwise no inbound 3389 rule at all. The built-in any-source
+      firewall group is never enabled.
     * The total physical RAM is asserted against the 8 GB cap
       (ram-limit.ps1) before anything else is configured.
     * The Tailscale auth key is passed through the TS_AUTHKEY environment
@@ -34,6 +36,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1") -LibraryOnly
 . (Join-Path $PSScriptRoot "ram-limit.ps1") -LibraryOnly
+. (Join-Path $PSScriptRoot "access-policy.ps1") -LibraryOnly
 
 function Resolve-SessionMinutes {
     param([AllowNull()][AllowEmptyString()][string]$Value)
@@ -118,16 +121,23 @@ function Set-DesktopAccount {
 }
 
 function Set-RdpConfiguration {
+    <# Applies the access-policy decision. There is intentionally NO code
+       path that enables the built-in "Remote Desktop" firewall group:
+       that group allows 3389 from any source. The built-in group is
+       disabled on every run, and at most one scoped rule (Tailscale
+       CGNAT range, or an explicitly private CIDR) is created. #>
     param(
-        [AllowNull()][AllowEmptyString()][string]$AllowedCidr = "",
+        [Parameter(Mandatory = $true)][ValidateSet("tailscale", "private-cidr", "none")][string]$AccessMode,
+        [AllowEmptyString()][string]$FirewallCidr = "",
         [switch]$DryRun
     )
     if ($DryRun) {
-        Write-Host "[DRYRUN] enable RDP (fDenyTSConnections=0), enforce NLA (UserAuthentication=1)"
-        if (-not [string]::IsNullOrWhiteSpace($AllowedCidr)) {
-            Write-Host "[DRYRUN] firewall: allow TCP 3389 from $AllowedCidr only"
+        Write-Host "[DRYRUN] enable RDP (fDenyTSConnections=0), enforce NLA (UserAuthentication=1), access mode=$AccessMode"
+        Write-Host "[DRYRUN] firewall: disable built-in Remote Desktop group (no any-source rule is ever enabled)"
+        if (-not [string]::IsNullOrWhiteSpace($FirewallCidr)) {
+            Write-Host "[DRYRUN] firewall: allow TCP 3389 from $FirewallCidr only"
         } else {
-            Write-Host "[DRYRUN] firewall: enable built-in Remote Desktop rule (no CIDR supplied - open profile)"
+            Write-Host "[DRYRUN] firewall: NO inbound 3389 rule (local console only until Tailscale/private CIDR is configured)"
         }
         Write-Host "[DRYRUN] TermService startup=Automatic, start service"
         return
@@ -138,16 +148,15 @@ function Set-RdpConfiguration {
     # against pre-auth attacks; do not reintroduce that.
     Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 1
 
-    if (-not [string]::IsNullOrWhiteSpace($AllowedCidr)) {
-        Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
-        $existing = Get-NetFirewallRule -DisplayName "Penny RDP (scoped)" -ErrorAction SilentlyContinue
-        if ($existing) { Remove-NetFirewallRule -DisplayName "Penny RDP (scoped)" -ErrorAction SilentlyContinue }
+    Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+    $existing = Get-NetFirewallRule -DisplayName "Penny RDP (scoped)" -ErrorAction SilentlyContinue
+    if ($existing) { Remove-NetFirewallRule -DisplayName "Penny RDP (scoped)" -ErrorAction SilentlyContinue }
+    if (-not [string]::IsNullOrWhiteSpace($FirewallCidr)) {
         New-NetFirewallRule -DisplayName "Penny RDP (scoped)" -Direction Inbound -Action Allow `
-            -Protocol TCP -LocalPort 3389 -RemoteAddress $AllowedCidr -Profile Any | Out-Null
-        Write-Host "Firewall: TCP 3389 allowed from $AllowedCidr only."
+            -Protocol TCP -LocalPort 3389 -RemoteAddress $FirewallCidr -Profile Any | Out-Null
+        Write-Host "Firewall: TCP 3389 allowed from $FirewallCidr only (access mode: $AccessMode)."
     } else {
-        Write-Warning "No RDP_ALLOWED_CIDR supplied: enabling the built-in Remote Desktop firewall rule (any source). Set RDP_ALLOWED_CIDR to scope it."
-        Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+        Write-Warning "Access mode 'none': no inbound 3389 firewall rule created. RDP is reachable only from this machine's console until Tailscale or a private CIDR is configured."
     }
 
     Set-Service -Name TermService -StartupType Automatic
@@ -194,6 +203,25 @@ function Get-TailscaleIpv4 {
     return ""
 }
 
+function Disable-TailscaleNetwork {
+    <# Explicit PENNY_TAILSCALE=0: disconnect the client (does not delete
+       the machine from the tailnet; `tailscale down` only). #>
+    param([switch]$DryRun)
+    $exe = "C:\Program Files\Tailscale\tailscale.exe"
+    if ($DryRun) {
+        Write-Host "[DRYRUN] tailscale down (PENNY_TAILSCALE explicitly disabled)"
+        return
+    }
+    if (Test-Path -LiteralPath $exe) {
+        & $exe down 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "Tailscale disconnected (PENNY_TAILSCALE=0)."
+        } else {
+            Write-Host "[PENNY] tailscale down returned exit $LASTEXITCODE; continuing (firewall policy still applied)."
+        }
+    }
+}
+
 function Join-TailscaleNetwork {
     param(
         [AllowNull()][AllowEmptyString()][string]$AuthKey = "",
@@ -201,7 +229,7 @@ function Join-TailscaleNetwork {
         [switch]$DryRun
     )
     if ([string]::IsNullOrWhiteSpace($AuthKey)) {
-        Write-Host "[PENNY] Tailscale skipped: no TS_AUTHKEY configured (direct/VPC access only)."
+        Write-Host "[PENNY] Tailscale skipped: no TS_AUTHKEY configured."
         return ""
     }
     if ($DryRun) {
@@ -283,22 +311,28 @@ function Publish-ConnectionInfo {
         [Parameter(Mandatory = $true)][string]$HostNameText,
         [Parameter(Mandatory = $true)][int]$Minutes,
         [Parameter(Mandatory = $true)][string]$StateDirPath,
+        [string]$AccessMode = "unknown",
+        [bool]$TailscaleEnabled = $false,
         [switch]$DryRun
     )
     $started = (Get-Date).ToUniversalTime()
     $expires = $started.AddMinutes($Minutes)
+    $remotelyReachable = ($AccessMode -eq "tailscale" -or $AccessMode -eq "private-cidr")
     $info = [ordered]@{
-        ready          = $true
-        status         = "ready"
-        hostname       = $HostNameText
-        ip             = $Ip
-        username       = $User
-        port           = 3389
-        ram_limit_gb   = (Get-RamLimitGB)
-        started_at     = $started.ToString("o")
-        expires_at     = $expires.ToString("o")
-        rotation_after = "backup + reboot/recreate at expiry; see docs/BACKUP-RESTORE.md"
-        password_note  = "Password is the RDP_PASSWORD secret you configured in GitHub. It is never printed or stored in this file."
+        ready             = $remotelyReachable
+        status            = if ($remotelyReachable) { "ready" } else { "local-only" }
+        hostname          = $HostNameText
+        ip                = $Ip
+        username          = $User
+        port              = 3389
+        access_mode       = $AccessMode
+        tailscale_enabled = $TailscaleEnabled
+        remote_reachable  = $remotelyReachable
+        ram_limit_gb      = (Get-RamLimitGB)
+        started_at        = $started.ToString("o")
+        expires_at        = $expires.ToString("o")
+        rotation_after    = "backup + reboot at expiry; see docs/BACKUP-RESTORE.md"
+        password_note     = "Password is the RDP_PASSWORD secret you configured in GitHub. It is never printed or stored in this file."
     }
     if (-not $DryRun) {
         Ensure-Directory $StateDirPath
@@ -306,11 +340,12 @@ function Publish-ConnectionInfo {
     }
     $lines = @(
         "================ PENNY RDP CONNECTION ================",
-        "Status   : ready",
+        "Status   : $($info.status)",
         "Host     : $HostNameText",
         "Address  : $Ip",
         "Port     : 3389",
         "Username : $User",
+        "Access   : $AccessMode (tailscale_enabled=$TailscaleEnabled)",
         "Password : (not shown - use the secret you configured)",
         "RAM cap  : $((Get-RamLimitGB)) GB (enforced at provisioning + guest level)",
         "Rotation : backup before $($expires.ToString('o'))",
@@ -344,7 +379,7 @@ function Invoke-PennySetup {
         # Machine-wide settings so scheduled tasks (SYSTEM) inherit them.
         [Environment]::SetEnvironmentVariable("PENNY_RAM_LIMIT_GB", [string](Get-RamLimitGB), "Machine")
         foreach ($pair in @(
-            @("PENNY_BACKUP_REMOTE", ""),
+            @("PENNY_BACKUP_REMOTE", ""), @("PENNY_TAILSCALE", ""),
             @("PENNY_SESSION_MINUTES", ""), @("PENNY_AUTO_ROTATE", "")
         )) {
             $current = [Environment]::GetEnvironmentVariable($pair[0], "Process")
@@ -369,9 +404,39 @@ function Invoke-PennySetup {
     Write-Step "Creating the desktop account"
     Set-DesktopAccount -User $user -Password $password -DryRun:$DryRun
 
-    Write-Step "Turning on Remote Desktop (NLA enforced)"
+    # Resolve the access policy BEFORE touching the firewall. Tailscale is
+    # joined first so the firewall decision uses the real connection state;
+    # a public CIDR is refused here (see access-policy.ps1).
     $cidr = Get-EnvOrDefault -Name "RDP_ALLOWED_CIDR" -Default ""
-    Set-RdpConfiguration -AllowedCidr $cidr -DryRun:$DryRun
+    $tsToggle = [Environment]::GetEnvironmentVariable("PENNY_TAILSCALE")
+    $tsKey = Get-EnvOrDefault -Name "TS_AUTHKEY" -Default ""
+    $hasTsKey = -not [string]::IsNullOrWhiteSpace($tsKey)
+    $tsEnabled = Get-TailscaleEnabled -Toggle $tsToggle -HasAuthKey $hasTsKey
+
+    $minutes = Resolve-SessionMinutes -Value ""
+    $env:PENNY_SESSION_MINUTES = [string]$minutes
+    $runId = Get-EnvOrDefault -Name "GITHUB_RUN_ID" -Default ""
+    $hostName = if (-not [string]::IsNullOrWhiteSpace($runId)) { "penny-$runId" } else { "penny-$env:COMPUTERNAME".ToLowerInvariant() }
+
+    $tsIp = ""
+    if ($tsEnabled) {
+        Write-Step "Joining Tailscale network (before firewall configuration)"
+        $tsIp = Join-TailscaleNetwork -AuthKey $tsKey -HostName $hostName -DryRun:$DryRun
+    } else {
+        Write-Step "Tailscale disabled or not configured"
+        $tsTrimmed = ([string]$tsToggle).Trim().ToLowerInvariant()
+        if ($tsTrimmed -in @("0", "false", "no", "off")) {
+            Disable-TailscaleNetwork -DryRun:$DryRun
+        }
+    }
+
+    $access = Resolve-RdpAccessMode -Toggle $tsToggle -HasAuthKey $hasTsKey `
+        -AllowedCidr $cidr `
+        -TailscaleConnected:($tsEnabled -and ($DryRun -or -not [string]::IsNullOrWhiteSpace($tsIp)))
+    Write-Step "Access policy resolved: mode=$($access.Mode) firewall_cidr=$(if ($access.FirewallCidr) { $access.FirewallCidr } else { '(none)' })"
+
+    Write-Step "Turning on Remote Desktop (NLA enforced, firewall per access policy)"
+    Set-RdpConfiguration -AccessMode $access.Mode -FirewallCidr $access.FirewallCidr -DryRun:$DryRun
 
     $wallpaperUrl = Get-EnvOrDefault -Name "PENNY_WALLPAPER_URL" -Default ""
     if (-not [string]::IsNullOrWhiteSpace($wallpaperUrl)) {
@@ -381,15 +446,6 @@ function Invoke-PennySetup {
         Write-Step "Wallpaper skipped (PENNY_WALLPAPER_URL not set; the original hard-coded third-party URL was removed)"
     }
 
-    $minutes = Resolve-SessionMinutes -Value ""
-    $env:PENNY_SESSION_MINUTES = [string]$minutes
-    $runId = Get-EnvOrDefault -Name "GITHUB_RUN_ID" -Default ""
-    $hostName = if (-not [string]::IsNullOrWhiteSpace($runId)) { "penny-$runId" } else { "penny-$env:COMPUTERNAME".ToLowerInvariant() }
-
-    Write-Step "Joining Tailscale network (only if configured)"
-    $tsKey = Get-EnvOrDefault -Name "TS_AUTHKEY" -Default ""
-    $tsIp = Join-TailscaleNetwork -AuthKey $tsKey -HostName $hostName -DryRun:$DryRun
-
     Write-Step "Registering backup + session watcher tasks"
     $autoRotate = ConvertTo-EnvBool -Value ([Environment]::GetEnvironmentVariable("PENNY_AUTO_ROTATE"))
     Register-PennyScheduledTasks -ScriptDir $PSScriptRoot -AutoRotate $autoRotate -DryRun:$DryRun
@@ -398,7 +454,8 @@ function Invoke-PennySetup {
     $ip = Get-PrimaryIpv4 -TailscaleIp $tsIp
     if ([string]::IsNullOrWhiteSpace($ip)) { $ip = $env:COMPUTERNAME }
     $info = Publish-ConnectionInfo -Ip $ip -User $user -HostNameText $hostName `
-        -Minutes $minutes -StateDirPath $StateDirPath -DryRun:$DryRun
+        -Minutes $minutes -StateDirPath $StateDirPath `
+        -AccessMode $access.Mode -TailscaleEnabled $tsEnabled -DryRun:$DryRun
 
     Write-Step "Desktop ready. This script exits now; the session is provided by this machine, not by holding a CI job open."
     Write-Host "[PENNY] next rotation/backup deadline: $($info.expires_at). See docs/BACKUP-RESTORE.md."

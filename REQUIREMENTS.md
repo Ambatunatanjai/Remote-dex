@@ -12,7 +12,8 @@
 
 ## GitHub side
 - Secret: `RDP_PASSWORD` (optional: `TS_AUTHKEY`)
-- Optional variables: `RDP_ALLOWED_CIDR`, `RDP_USER`,
+- Optional variables: `RDP_ALLOWED_CIDR` (private/LAN only),
+  `RDP_USER`, `PENNY_TAILSCALE` (`1`/`0`, empty=auto from `TS_AUTHKEY`),
   `PENNY_SESSION_MINUTES`, `PENNY_AUTO_ROTATE`, `BACKUP_REMOTE`
   (full table: docs/SECRETS.md)
 - No cloud provider account, no Terraform, no AWS anything
@@ -22,4 +23,4 @@
   machine without exposing 3389, or rely on the CIDR-scoped firewall rule
 
 ## Local development
-- PowerShell 5.1+ to run `tests/Run-Tests.ps1` (46 assertions, no Pester needed)
+- PowerShell 5.1+ to run `tests/Run-Tests.ps1` (72 assertions, no Pester needed)

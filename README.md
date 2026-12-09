@@ -44,15 +44,37 @@ for Windows Update / Tailscale if used.
    classes). Optional secret `TS_AUTHKEY`. Optional variables:
    `RDP_ALLOWED_CIDR`, `PENNY_SESSION_MINUTES`, `PENNY_AUTO_ROTATE`,
    `BACKUP_REMOTE`, `RDP_USER`.
-3. Run workflow **Penny RDP (self-hosted)** with action `provision`
-   (fill `allowed_cidr` with your current public IP `/32` if you didn't
-   set the variable).
+3. Run workflow **Penny RDP (self-hosted)** with action `provision`.
+   Recommended: also set the `TS_AUTHKEY` secret so access is via
+   Tailscale (next section). Without Tailscale you may only allow a
+   private/LAN CIDR (e.g. `192.168.1.0/24`); a public CIDR is refused.
 4. The run summary shows **IP, port (3389), username, status, RAM cap**.
    The **password is never printed** — connect with the `RDP_PASSWORD`
    secret value you set.
-5. Later: `status` re-prints connection info, `backup` runs an on-demand
-   backup now, `rotate` backs up and reboots the machine (runner service
-   resumes automatically; Penny comes back with the same disk).
+5. Later actions (same workflow): `status` measures and prints the live
+machine state, `backup` backs up now, `start`/`stop` toggle the RDP
+service, `restart` backs up and reboots the machine (runner service
+resumes automatically; Penny comes back with the same disk),
+`maintenance` runs the session-watcher check + backup + status.
+
+## Tailscale (recommended remote-access path)
+
+Port 3389 is **never exposed to the public Internet** by this project.
+With Tailscale on, Windows Firewall allows 3389 **only from the Tailnet
+range `100.64.0.0/10`** — your other devices join the tailnet and connect
+to this machine's `100.x` address. Setup:
+
+1. In the Tailscale admin console create an **auth key** for this machine
+   (prefer a dedicated key; note its expiry) and store it as the
+   `TS_AUTHKEY` GitHub secret. It is passed via environment, never argv/log.
+2. Leave `PENNY_TAILSCALE` unset (auto: on when a key exists) or set it
+   to `1` to require it. Run `provision`. The summary's live status shows
+   the measured `tailscale_ipv4` and backend state — nothing is invented.
+3. Restrict further with a Tailscale ACL granting only your devices
+   access to this machine on TCP 3389 (example in docs/SECRETS.md).
+4. **Disable**: set variable `PENNY_TAILSCALE=0` and run `provision`
+   again — setup runs `tailscale down` and reapplies the firewall policy
+   (private CIDR only if configured, otherwise no inbound rule).
 
 The 6-hour cycle needs no GitHub schedule: local scheduled tasks on the
 machine run the hourly backup and the session watcher (backup at T−30 min,
@@ -85,10 +107,14 @@ has more — the check measures the environment it runs in.
 
 ## Security posture
 
-- NLA **on**, firewall scoped to your CIDR, password validated and never
-  shown or stored in files, Tailscale key passed by environment (never
-  argv), connection info only in the run summary + a local state file
-  (never committed), workflow permissions `contents: read`.
+- NLA **on**; firewall per `scripts/access-policy.ps1` — Tailscale range
+  only, or an explicitly private CIDR, or no inbound rule. The built-in
+  any-source Remote Desktop firewall group is disabled on every setup
+  run, and public CIDRs are refused. Password validated, never shown or
+  stored in files; Tailscale key by environment (never argv); the run
+  summary is built from *live measured* status (`scripts/status.ps1`),
+  and if status cannot be collected the workflow fails instead of
+  printing invented details. Workflow permissions `contents: read`.
 
 ## Tests
 
@@ -96,7 +122,7 @@ has more — the check measures the environment it runs in.
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 ```
 
-46 assertions: script parsing, RAM ceiling (incl. executing a child under
+72 assertions: script parsing, RAM ceiling (incl. executing a child under
 the Job Object), watcher decisions, secret redaction, backup→restore
 round-trip, corruption + zip-slip rejection, retention pruning, and a
 full `setup.ps1 -DryRun`.
@@ -105,6 +131,9 @@ full `setup.ps1 -DryRun`.
 
 ```
 .github/workflows/penny-rdp.yml   GitHub Actions workflow (self-hosted only)
+scripts/access-policy.ps1         Tailscale/private-CIDR/no-rule decision (refuses public 3389)
+scripts/status.ps1                live measured machine status (RAM, service, listener, Tailscale)
+scripts/rdp-service.ps1           TermService start/stop control
 scripts/setup.ps1                 desktop setup (RDP/NLA/firewall/user/tasks)
 scripts/ram-limit.ps1             8 GB ceiling: assert + WSL pin + Job Object
 scripts/backup.ps1                archive → persistent folder, manifest+sha256, retention

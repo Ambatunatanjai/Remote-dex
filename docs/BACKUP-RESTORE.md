@@ -38,7 +38,7 @@ Only the newest `PENNY_BACKUP_RETENTION` archives are kept (default 10).
 |---|---|
 | Hourly | Scheduled task `PennyBackupHourly` on the machine runs `backup.ps1`. |
 | 30 min before the session deadline | `PennySessionWatcher` (every 5 min) backs up once, then records `backed_up_at` in `C:\PennyDesk\state\session-state.json`. |
-| On demand | Workflow action `backup` (and `rotate`, which backs up first). Short-lived jobs on the same machine. |
+| On demand | Workflow action `backup` (and `restart`/`maintenance`, which back up first). Short-lived jobs on the same machine. |
 
 Locked files (open documents, databases) are skipped and reported by
 name in the log and in the manifest's `skipped` list; everything else

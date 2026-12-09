@@ -55,6 +55,9 @@ Write-Host "== Loading libraries =="
 . (Join-Path $root "scripts\restore.ps1") -LibraryOnly
 . (Join-Path $root "scripts\session-watcher.ps1") -LibraryOnly
 . (Join-Path $root "scripts\setup.ps1") -LibraryOnly
+. (Join-Path $root "scripts\access-policy.ps1") -LibraryOnly
+. (Join-Path $root "scripts\rdp-service.ps1") -LibraryOnly
+. (Join-Path $root "scripts\status.ps1") -LibraryOnly
 
 Write-Host "== 2. RAM ceiling =="
 Assert-True "default RAM limit is 8 GB" ((Get-RamLimitGB -Value "") -eq 8)
@@ -170,6 +173,63 @@ Assert-True "setup DryRun returns port 3389" ($setupInfo.port -eq 3389)
 Assert-True "setup DryRun returns the configured user" ($setupInfo.username -eq "pennytest")
 Assert-True "setup DryRun writes no connection file" `
     (-not (Test-Path -LiteralPath (Join-Path $testRoot "setup-state\connection.local.json")))
+
+Write-Host "== 7. Access policy (no public 3389, ever) =="
+$modeTs = Resolve-RdpAccessMode -Toggle "" -HasAuthKey $true -AllowedCidr "203.0.113.4/32"
+Assert-True "Tailscale on -> mode tailscale (public CIDR ignored)" ($modeTs.Mode -eq "tailscale")
+Assert-True "Tailscale on -> firewall is the CGNAT range only" ($modeTs.FirewallCidr -eq "100.64.0.0/10")
+Assert-Throws "Tailscale off + public CIDR is refused" {
+    $null = Resolve-RdpAccessMode -Toggle "0" -HasAuthKey $true -AllowedCidr "203.0.113.4/32"
+}
+Assert-Throws "PENNY_TAILSCALE=1 without auth key throws" {
+    $null = Resolve-RdpAccessMode -Toggle "1" -HasAuthKey $false -AllowedCidr ""
+}
+$modeLan = Resolve-RdpAccessMode -Toggle "0" -HasAuthKey $false -AllowedCidr "192.168.1.0/24"
+Assert-True "Tailscale off + private CIDR -> private-cidr" ($modeLan.Mode -eq "private-cidr")
+$modeNone = Resolve-RdpAccessMode -Toggle "" -HasAuthKey $false -AllowedCidr ""
+Assert-True "nothing configured -> mode none, no firewall rule" `
+    ($modeNone.Mode -eq "none" -and [string]::IsNullOrWhiteSpace($modeNone.FirewallCidr))
+foreach ($case in @(
+    @{ C = "10.0.0.5/32"; E = $true }, @{ C = "172.16.0.0/12"; E = $true },
+    @{ C = "172.32.0.0/24"; E = $false }, @{ C = "192.168.0.0/15"; E = $false },
+    @{ C = "100.101.0.0/16"; E = $true }, @{ C = "8.8.8.8/32"; E = $false },
+    @{ C = "bukan-cidr"; E = $false }, @{ C = "192.168.1.1/33"; E = $false }
+)) {
+    Assert-True "private classifier $($case.C) = $($case.E)" ((Test-IsPrivateCidr -Cidr $case.C) -eq $case.E)
+}
+
+Write-Host "== 8. RDP service control (DryRun) =="
+$svcStop = Set-RdpServiceState -State Stop -DryRun
+Assert-True "stop DryRun reports plan without changes" ($svcStop.DryRun -and $svcStop.Action -eq "Stop")
+$svcStart = Set-RdpServiceState -State Start -DryRun
+Assert-True "start DryRun reports plan without changes" ($svcStart.DryRun -and $svcStart.Action -eq "Start")
+
+Write-Host "== 9. Live machine status (injected measurements) =="
+$statusStateDir = Join-Path $testRoot "status-state"
+$statusBackupDir = Join-Path $testRoot "status-backups"
+New-Item -ItemType Directory -Path $statusBackupDir -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $statusBackupDir "penny-backup-20260101-000000.zip") -Value "dummy" -Encoding ASCII
+$null = New-SessionState -Path (Join-Path $statusStateDir "session-state.json")
+$env:PENNY_TAILSCALE = "1"
+$env:TS_AUTHKEY = $strongPw
+$st = Get-MachineStatus -StateDirPath $statusStateDir -BackupDirPath $statusBackupDir `
+    -HostNameOverride "test-host" -TotalRamMBOverride 8192 `
+    -RdStatusOverride "Running" -RdStartupOverride "Automatic" `
+    -PortListeningOverride $true -PortAddressesOverride @("100.101.1.2") `
+    -TailscaleBackendOverride "Running" -TailscaleIpOverride "100.101.1.2" `
+    -AccountExistsOverride "true"
+[Environment]::SetEnvironmentVariable("PENNY_TAILSCALE", $null, "Process")
+[Environment]::SetEnvironmentVariable("TS_AUTHKEY", $null, "Process")
+Assert-True "status hostname is the measured one" ($st.hostname -eq "test-host")
+Assert-True "status RAM within limit at 8192 MB" ($st.ram_within_limit -eq $true)
+Assert-True "status reports listener + Tailscale IP" `
+    ($st.port_3389_listening -eq $true -and $st.tailscale_ipv4 -eq "100.101.1.2")
+Assert-True "status tailscale_enabled_configured from toggle" ($st.tailscale_enabled_configured -eq $true)
+Assert-True "status finds the latest backup" ($st.latest_backup.Name -eq "penny-backup-20260101-000000.zip")
+$propNames = (@($st.PSObject.Properties.Name) + @($st.latest_backup.PSObject.Properties.Name)) -join ","
+Assert-True "status object carries no credential fields" ($propNames -notmatch "password|authkey|secret")
+Publish-MachineStatus -Status $st -StateDirPath $statusStateDir | Out-Null
+Assert-True "status file published" (Test-Path -LiteralPath (Join-Path $statusStateDir "status.local.json"))
 
 Write-Host ""
 Write-Host ("RESULT: {0} passed, {1} failed" -f $script:Passed, $script:Failed)

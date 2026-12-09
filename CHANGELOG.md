@@ -1,5 +1,32 @@
 # Changelog
 
+## Revision — Tailscale-only exposure, live status, start/stop/restart
+
+- **Access policy** (`scripts/access-policy.ps1`): port 3389 is never
+  exposed publicly. Tailscale on → firewall allows `100.64.0.0/10` only;
+  Tailscale off → only an explicitly private/LAN CIDR (public CIDRs are
+  refused & unit-tested, incl. a signed-shift overflow bug the tests
+  caught); neither → no inbound rule. The built-in any-source Remote
+  Desktop firewall group fallback was deleted from setup and is now
+  disabled on every run.
+- **Tailscale toggle** `PENNY_TAILSCALE` (empty=auto from `TS_AUTHKEY`
+  secret, `1`=require, `0`=disable + `tailscale down` during provision).
+  Join happens before firewall configuration; if Tailscale is enabled
+  but not connected, setup refuses to open any other path.
+- **Live status** (`scripts/status.ps1`): workflow `status` (and the
+  post-action summary for provision/start/stop/maintenance) now prints
+  measured hostname, RAM, TermService state, actual 3389 listener,
+  Tailscale backend/IP, session age and latest backup. If status cannot
+  be collected the workflow fails instead of inventing details.
+- **Workflow actions** added: `start`, `stop` (TermService control via
+  `scripts/rdp-service.ps1`), `restart` (backup + reboot; replaces
+  `rotate`), `maintenance` (watcher check + backup + live status).
+  A pre-flight validation step enforces the access configuration before
+  anything on the machine is touched.
+- Tests: 72 assertions (access-policy matrix, classifier boundaries,
+  service DryRun, injected live-status builder with a no-credential-
+  fields assertion).
+
 ## Revision — GitHub Actions self-hosted only, no cloud provider
 
 - **Removed**: the entire AWS/Terraform layer (`infra/terraform/`, S3, SSM,
