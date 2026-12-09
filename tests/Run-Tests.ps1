@@ -231,6 +231,23 @@ Assert-True "status object carries no credential fields" ($propNames -notmatch "
 Publish-MachineStatus -Status $st -StateDirPath $statusStateDir | Out-Null
 Assert-True "status file published" (Test-Path -LiteralPath (Join-Path $statusStateDir "status.local.json"))
 
+Write-Host "== 10. Tailscale plan (join vs existing login vs off) =="
+$pAuto = Get-TailscalePlan -Toggle "" -HasAuthKey $true -ExistingConnected $false
+Assert-True "auto + key -> join needed" ($pAuto.Enabled -and $pAuto.JoinNeeded)
+$pExisting = Get-TailscalePlan -Toggle "" -HasAuthKey $false -ExistingConnected $true
+Assert-True "no key + existing login -> use existing, no join" `
+    ($pExisting.Enabled -and $pExisting.UseExisting -and -not $pExisting.JoinNeeded)
+$pRequired = Get-TailscalePlan -Toggle "1" -HasAuthKey $false -ExistingConnected $true
+Assert-True "toggle=1 + existing login satisfies requirement" ($pRequired.Enabled -and $pRequired.UseExisting)
+Assert-Throws "toggle=1 + no key + no existing login throws" {
+    $null = Get-TailscalePlan -Toggle "1" -HasAuthKey $false -ExistingConnected $false
+}
+$pOff = Get-TailscalePlan -Toggle "0" -HasAuthKey $true -ExistingConnected $true
+Assert-True "toggle=0 -> explicitly disabled even if connected" `
+    (-not $pOff.Enabled -and $pOff.ExplicitlyDisabled)
+$pNone = Get-TailscalePlan -Toggle "" -HasAuthKey $false -ExistingConnected $false
+Assert-True "nothing configured -> disabled, no join" (-not $pNone.Enabled -and -not $pNone.JoinNeeded)
+
 Write-Host ""
 Write-Host ("RESULT: {0} passed, {1} failed" -f $script:Passed, $script:Failed)
 if ($script:Failed -gt 0) {

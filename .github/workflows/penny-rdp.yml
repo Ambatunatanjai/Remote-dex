@@ -3,7 +3,7 @@ name: Penny RDP (self-hosted)
 # Pure GitHub Actions automation, executed on YOUR OWN Windows runner
 # machine (register a self-hosted runner on the existing Windows RDP
 # machine - it automatically gets the self-hosted/Windows/X64 labels;
-# see docs/SECRETS.md). There is deliberately NO GitHub-hosted fallback:
+# see docs/RUNNER-SETUP.md). There is deliberately NO GitHub-hosted fallback:
 # holding an RDP session on a GitHub-hosted runner is against GitHub's
 # usage rules (docs/GITHUB-LIMITS.md). No cloud provider is used.
 #

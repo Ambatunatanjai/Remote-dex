@@ -12,42 +12,36 @@ Windows machine. That machine is the RDP host, so it must be:
 
 ## 1. Register the runner (once, on the Windows machine)
 
+> **Step-by-step CMD guide: [RUNNER-SETUP.md](RUNNER-SETUP.md)** —
+> download, register with the temporary token from the GitHub UI,
+> install as a Windows Service, verify auto-start after reboot, and
+> set up Tailscale autostart. Summary:
+
 1. On GitHub: repo **Settings → Actions → Runners → New self-hosted runner**,
-   choose **Windows**, and follow the download steps on the machine
-   (you'll extract the runner package into e.g. `C:\actions-runner`).
-2. Configure it. **No custom label is required** — a Windows runner
-   automatically receives the labels this workflow targets
-   (`self-hosted`, `Windows`, `X64`):
+   choose **Windows**, copy the exact download version and the one-time
+   registration token it shows (valid 1 hour; type it only into CMD on
+   the RDP machine — never into chat, logs, or this repo).
+2. In an **Administrator CMD** on the machine: download/extract the
+   runner into `C:\actions-runner`, run
+   `config.cmd --url https://github.com/<OWNER>/<REPO> --token <TOKEN>`
+   (accept defaults; **no custom label needed** — Windows runners get
+   `self-hosted`, `Windows`, `X64` automatically), then
+   `svc.cmd install` + `svc.cmd start`.
+3. Verify in the GitHub UI: the runner shows **Idle** with labels
+   `self-hosted, Windows, X64`. Only then is it active. The workflow
+   targets exactly `[self-hosted, Windows, X64]` and has **no
+   GitHub-hosted fallback on purpose** (docs/GITHUB-LIMITS.md), so
+   every job runs on this same RDP machine.
 
-   ```powershell
-   cd C:\actions-runner
-   .\config.cmd --url https://github.com/<OWNER>/<REPO> --token <TOKEN>
-   ```
+### Verify the service & troubleshooting (CMD)
 
-3. Install it as a **Windows Service** so it starts automatically after
-   every reboot (required for the rotation/restart cycle — the machine
-   reboots, the service comes back by itself, the runner reconnects):
-
-   ```powershell
-   .\svc.cmd install
-   .\svc.cmd start
-   ```
-
-4. Verify in the GitHub UI: the runner shows **Idle** with labels
-   `self-hosted, Windows, X64`. The workflow targets exactly
-   `[self-hosted, Windows, X64]` and has **no GitHub-hosted fallback on
-   purpose** (docs/GITHUB-LIMITS.md). Every job therefore runs on this
-   same RDP machine.
-
-### Verify the service & troubleshooting
-
-```powershell
-# Service exists, is Automatic, and is Running (also after a reboot):
-Get-Service "actions.runner.*" | Select-Object Name, Status, StartType
-cd C:\actions-runner; .\svc.cmd status
-
-# Runner logs if it is not connecting:
-Get-Content .\_diag\Runner_*.log -Tail 50
+```bat
+cd C:\actions-runner
+svc.cmd status
+sc query state= all | findstr /I actions.runner
+sc query Tailscale
+"C:\Program Files\Tailscale\tailscale.exe" status
+:: Runner logs: newest file in C:\actions-runner\_diag\Runner_*.log (open in Notepad)
 ```
 
 - **Runner offline in GitHub UI**: check the service above is Running;

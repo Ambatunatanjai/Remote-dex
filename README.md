@@ -42,11 +42,16 @@ for Windows Update / Tailscale if used.
    `.\svc.cmd install` and `.\svc.cmd start`. No custom label is needed —
    the workflow targets exactly `[self-hosted, Windows, X64]`, which the
    runner receives by default. Full steps + service verification +
-   troubleshooting: [docs/SECRETS.md](docs/SECRETS.md).
+   troubleshooting: [docs/SECRETS.md](docs/SECRETS.md). Complete
+   CMD-only walkthrough (download, token registration, service +
+   Tailscale autostart, reboot test):
+   [docs/RUNNER-SETUP.md](docs/RUNNER-SETUP.md).
 2. Set the GitHub secret **`RDP_PASSWORD`** (≥12 chars, ≥3 character
-   classes). Optional secret `TS_AUTHKEY`. Optional variables:
-   `RDP_ALLOWED_CIDR`, `PENNY_SESSION_MINUTES`, `PENNY_AUTO_ROTATE`,
-   `BACKUP_REMOTE`, `RDP_USER`.
+   classes). Optional secret `TS_AUTHKEY` — only needed if the workflow
+   itself should join Tailscale; a machine already signed in to
+   Tailscale on its console needs no key secret. Optional variables:
+   `RDP_ALLOWED_CIDR`, `PENNY_TAILSCALE`, `PENNY_SESSION_MINUTES`,
+   `PENNY_AUTO_ROTATE`, `BACKUP_REMOTE`, `RDP_USER`.
 3. Run workflow **Penny RDP (self-hosted)** with action `provision`.
    Recommended: also set the `TS_AUTHKEY` secret so access is via
    Tailscale (next section). Without Tailscale you may only allow a
@@ -125,7 +130,7 @@ has more — the check measures the environment it runs in.
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 ```
 
-72 assertions: script parsing, RAM ceiling (incl. executing a child under
+78 assertions: script parsing, RAM ceiling (incl. executing a child under
 the Job Object), watcher decisions, secret redaction, backup→restore
 round-trip, corruption + zip-slip rejection, retention pruning, and a
 full `setup.ps1 -DryRun`.

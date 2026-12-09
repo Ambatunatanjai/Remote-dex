@@ -411,26 +411,37 @@ function Invoke-PennySetup {
     $tsToggle = [Environment]::GetEnvironmentVariable("PENNY_TAILSCALE")
     $tsKey = Get-EnvOrDefault -Name "TS_AUTHKEY" -Default ""
     $hasTsKey = -not [string]::IsNullOrWhiteSpace($tsKey)
-    $tsEnabled = Get-TailscaleEnabled -Toggle $tsToggle -HasAuthKey $hasTsKey
+    # (Resolved into $tsPlan below, which also honours an existing login.)
 
     $minutes = Resolve-SessionMinutes -Value ""
     $env:PENNY_SESSION_MINUTES = [string]$minutes
     $runId = Get-EnvOrDefault -Name "GITHUB_RUN_ID" -Default ""
     $hostName = if (-not [string]::IsNullOrWhiteSpace($runId)) { "penny-$runId" } else { "penny-$env:COMPUTERNAME".ToLowerInvariant() }
 
-    $tsIp = ""
-    if ($tsEnabled) {
+    # A machine already signed in to Tailscale (interactive login on the
+    # RDP console) counts as Tailscale-enabled without any auth key secret.
+    $preTsIp = ""
+    if (-not $DryRun) { $preTsIp = Get-TailscaleIpv4 }
+    $tsPlan = Get-TailscalePlan -Toggle $tsToggle -HasAuthKey $hasTsKey `
+        -ExistingConnected (-not [string]::IsNullOrWhiteSpace($preTsIp)) -DryRun:$DryRun
+    $tsEnabled = $tsPlan.Enabled
+    $tsIp = $preTsIp
+    if ($tsPlan.JoinNeeded) {
         Write-Step "Joining Tailscale network (before firewall configuration)"
         $tsIp = Join-TailscaleNetwork -AuthKey $tsKey -HostName $hostName -DryRun:$DryRun
+    } elseif ($tsPlan.UseExisting) {
+        Write-Step "Using the existing Tailscale login on this machine (no auth key join needed)"
+        Write-Host "Tailscale address already present: $tsIp"
     } else {
         Write-Step "Tailscale disabled or not configured"
-        $tsTrimmed = ([string]$tsToggle).Trim().ToLowerInvariant()
-        if ($tsTrimmed -in @("0", "false", "no", "off")) {
+        if ($tsPlan.ExplicitlyDisabled) {
             Disable-TailscaleNetwork -DryRun:$DryRun
         }
     }
 
-    $access = Resolve-RdpAccessMode -Toggle $tsToggle -HasAuthKey $hasTsKey `
+    $accessToggle = if ($tsPlan.UseExisting) { "1" } else { $tsToggle }
+    $accessHasKey = $hasTsKey -or $tsPlan.UseExisting
+    $access = Resolve-RdpAccessMode -Toggle $accessToggle -HasAuthKey $accessHasKey `
         -AllowedCidr $cidr `
         -TailscaleConnected:($tsEnabled -and ($DryRun -or -not [string]::IsNullOrWhiteSpace($tsIp)))
     Write-Step "Access policy resolved: mode=$($access.Mode) firewall_cidr=$(if ($access.FirewallCidr) { $access.FirewallCidr } else { '(none)' })"

@@ -151,8 +151,11 @@ function Get-MachineStatus {
 
     $tsEnabled = $false; $tsConfigError = $null
     try {
-        $tsEnabled = Get-TailscaleEnabled -Toggle ([Environment]::GetEnvironmentVariable("PENNY_TAILSCALE")) `
-            -HasAuthKey (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("TS_AUTHKEY")))
+        $liveConnected = ($tsLive.BackendState -eq "Running" -and -not [string]::IsNullOrWhiteSpace([string]$tsLive.IPv4))
+        $tsPlan = Get-TailscalePlan -Toggle ([Environment]::GetEnvironmentVariable("PENNY_TAILSCALE")) `
+            -HasAuthKey (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("TS_AUTHKEY"))) `
+            -ExistingConnected $liveConnected
+        $tsEnabled = $tsPlan.Enabled
     } catch {
         $tsConfigError = $_.Exception.Message
     }

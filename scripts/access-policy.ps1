@@ -84,6 +84,44 @@ function Get-TailscaleEnabled {
     throw "Invalid PENNY_TAILSCALE value '$Toggle'. Use empty (auto), 1, or 0."
 }
 
+function Get-TailscalePlan {
+    <#
+      Decides how setup should treat Tailscale:
+        JoinNeeded    - configured (key/toggle) -> run `tailscale up`
+        UseExisting   - machine is ALREADY connected (e.g. signed in
+                        interactively on the RDP machine) -> no key needed,
+                        no join; access mode still becomes "tailscale"
+        ExplicitlyDisabled - PENNY_TAILSCALE=0 -> caller runs tailscale down
+      A PENNY_TAILSCALE=1 requirement is satisfied by a live connection
+      even without a TS_AUTHKEY secret; without either, it throws.
+    #>
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Toggle = "",
+        [Parameter(Mandatory = $true)][bool]$HasAuthKey,
+        [bool]$ExistingConnected = $false,
+        [switch]$DryRun
+    )
+    $t = ([string]$Toggle).Trim().ToLowerInvariant()
+    if ($t -in @("0", "false", "no", "off")) {
+        return [pscustomobject]@{ Enabled = $false; JoinNeeded = $false; UseExisting = $false; ExplicitlyDisabled = $true }
+    }
+    $isOnToggle = $t -in @("1", "true", "yes", "on")
+    if ($isOnToggle -and -not $HasAuthKey) {
+        if ($ExistingConnected -and -not $DryRun) {
+            return [pscustomobject]@{ Enabled = $true; JoinNeeded = $false; UseExisting = $true; ExplicitlyDisabled = $false }
+        }
+        throw "PENNY_TAILSCALE is enabled ($t) but no TS_AUTHKEY secret is configured and no existing Tailscale connection was found. Set the TS_AUTHKEY secret, sign in to Tailscale on this machine first, or set PENNY_TAILSCALE=0."
+    }
+    $configEnabled = Get-TailscaleEnabled -Toggle $Toggle -HasAuthKey $HasAuthKey
+    if ($configEnabled) {
+        return [pscustomobject]@{ Enabled = $true; JoinNeeded = $true; UseExisting = $false; ExplicitlyDisabled = $false }
+    }
+    if ($ExistingConnected -and -not $DryRun) {
+        return [pscustomobject]@{ Enabled = $true; JoinNeeded = $false; UseExisting = $true; ExplicitlyDisabled = $false }
+    }
+    return [pscustomobject]@{ Enabled = $false; JoinNeeded = $false; UseExisting = $false; ExplicitlyDisabled = $false }
+}
+
 function Resolve-RdpAccessMode {
     param(
         [AllowNull()][AllowEmptyString()][string]$Toggle = "",

@@ -23,4 +23,4 @@
   machine without exposing 3389, or rely on the CIDR-scoped firewall rule
 
 ## Local development
-- PowerShell 5.1+ to run `tests/Run-Tests.ps1` (72 assertions, no Pester needed)
+- PowerShell 5.1+ to run `tests/Run-Tests.ps1` (78 assertions, no Pester needed)

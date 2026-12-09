@@ -1,5 +1,20 @@
 # Changelog
 
+## Revision — CMD runner registration guide + existing-Tailscale-login detection
+
+- Added `docs/RUNNER-SETUP.md`: complete Administrator-CMD walkthrough
+  (download runner, register with the temporary token from the GitHub
+  UI, install as an automatic Windows Service, verify in the GitHub UI,
+  Tailscale install + `sc config Tailscale start= auto` autostart,
+  reboot test, secrets/variables, troubleshooting, removal).
+  `docs/SECRETS.md` §1 now summarises this with CMD verification commands.
+- `scripts/access-policy.ps1`: new `Get-TailscalePlan` — a machine
+  already signed in to Tailscale (interactive login on the RDP console)
+  is used as-is without needing a `TS_AUTHKEY` secret or a re-join;
+  `PENNY_TAILSCALE=1` is satisfied by a live connection. `setup.ps1`
+  and `status.ps1` use the plan, so access mode/status reflect the
+  existing login honestly. Tests: 78 assertions.
+
 ## Revision — existing Windows RDP machine as the self-hosted runner (final shape)
 
 - **Removed again, permanently**: the AWS/Terraform provisioning layer
