@@ -1,0 +1,179 @@
+#Requires -Version 5.1
+<#
+  Self-contained test suite for the PennyDesk PowerShell scripts.
+  No Pester dependency (hosts here ship Pester 3.x, whose syntax differs).
+
+  Run:  powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
+  Exit code 0 = all assertions passed, 1 = at least one failure.
+  Safe on a development machine: setup is exercised only in -DryRun mode and
+  all file effects happen under a temp directory.
+#>
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$script:Passed = 0
+$script:Failed = 0
+$script:Failures = @()
+
+function Assert-True {
+    param([string]$Name, [bool]$Condition)
+    if ($Condition) {
+        $script:Passed++
+        Write-Host "[PASS] $Name" -ForegroundColor Green
+    } else {
+        $script:Failed++
+        $script:Failures += $Name
+        Write-Host "[FAIL] $Name" -ForegroundColor Red
+    }
+}
+
+function Assert-Throws {
+    param([string]$Name, [scriptblock]$Body)
+    $threw = $false
+    try { & $Body } catch { $threw = $true }
+    Assert-True $Name $threw
+}
+
+# Clean environment slate for resolvers.
+foreach ($n in @("PENNY_RAM_LIMIT_GB", "PENNY_SESSION_MINUTES", "SESSION_MINUTES",
+                 "PENNY_BACKUP_REMOTE", "PENNY_BACKUP_BUCKET", "PENNY_BACKUP_SOURCES",
+                 "PENNY_WALLPAPER_URL", "TS_AUTHKEY", "RDP_PASSWORD", "PENNY_RDP_PASSWORD")) {
+    [Environment]::SetEnvironmentVariable($n, $null, "Process")
+}
+
+Write-Host "== 1. PowerShell parse check (all scripts) =="
+$parseTargets = @(Get-ChildItem -LiteralPath (Join-Path $root "scripts") -Filter "*.ps1" -File) +
+                @(Get-Item -LiteralPath (Join-Path $root "infra\terraform\templates\bootstrap.ps1"))
+foreach ($file in $parseTargets) {
+    $tokens = $null; $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+    Assert-True "parse $($file.Name) (errors: $(@($errors).Count))" (@($errors).Count -eq 0)
+}
+
+Write-Host "== Loading libraries =="
+. (Join-Path $root "scripts\common.ps1") -LibraryOnly
+. (Join-Path $root "scripts\ram-limit.ps1") -LibraryOnly
+. (Join-Path $root "scripts\backup.ps1") -LibraryOnly
+. (Join-Path $root "scripts\restore.ps1") -LibraryOnly
+. (Join-Path $root "scripts\session-watcher.ps1") -LibraryOnly
+. (Join-Path $root "scripts\setup.ps1") -LibraryOnly
+
+Write-Host "== 2. RAM ceiling =="
+Assert-True "default RAM limit is 8 GB" ((Get-RamLimitGB -Value "") -eq 8)
+Assert-True "explicit 4 GB is accepted" ((Get-RamLimitGB -Value "4") -eq 4)
+Assert-Throws "RAM limit above 8 GB is rejected" { $null = Get-RamLimitGB -Value "16" }
+Assert-Throws "non-numeric RAM limit is rejected" { $null = Get-RamLimitGB -Value "eight" }
+Assert-True "8192 MB is within 8 GB" (Test-WithinRamLimit -TotalMB 8192 -LimitValue "8")
+Assert-True "16384 MB exceeds 8 GB" (-not (Test-WithinRamLimit -TotalMB 16384 -LimitValue "8"))
+Assert-Throws "Assert-RamLimit refuses a 16 GB host" { $null = Assert-RamLimit -TotalMB 16384 -LimitValue "8" }
+
+$testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pennydesk-tests-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+try {
+    $wslPath = Join-Path $testRoot "wsltest\.wslconfig"
+    $applied = Apply-RamLimit -PhysicalRamMB 8192 -WslConfigPath $wslPath
+    Assert-True "Apply-RamLimit reports within limit" ($applied.WithinLimit -eq $true)
+    $wslContent = Get-Content -LiteralPath $wslPath -Raw
+    Assert-True ".wslconfig pins memory=8GB" ($wslContent -match 'memory=8GB')
+
+    $cmdExe = Join-Path $env:SystemRoot "System32\cmd.exe"
+    $exitCode = Start-LimitedProcess -FilePath $cmdExe -ArgumentList "/c exit 0"
+    Assert-True "Start-LimitedProcess runs a child under the Job Object (exit 0)" ($exitCode -eq 0)
+} catch {
+    Assert-True "RAM application block threw unexpectedly: $($_.Exception.Message)" $false
+}
+
+Write-Host "== 3. Session watcher decisions =="
+Assert-True "age 0 -> none" ((Get-SessionAction -AgeMinutes 0 -LimitMinutesValue 360 -BackedUp $false) -eq "none")
+Assert-True "age 331 (limit 360, lead 30) -> backup" ((Get-SessionAction -AgeMinutes 331 -LimitMinutesValue 360 -BackedUp $false) -eq "backup")
+Assert-True "age 355 already backed up -> none" ((Get-SessionAction -AgeMinutes 355 -LimitMinutesValue 360 -BackedUp $true) -eq "none")
+Assert-True "age 360 -> rotate" ((Get-SessionAction -AgeMinutes 360 -LimitMinutesValue 360 -BackedUp $true) -eq "rotate")
+
+$statePath = Join-Path $testRoot "state\session-state.json"
+$state = New-SessionState -Path $statePath
+Assert-True "session state created" (Test-Path -LiteralPath $statePath)
+$started = [datetime]::Parse([string]$state.started_at, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+$early = Invoke-SessionWatcher -StatePath $statePath -LimitMinutes 360 -DryRun -NowUtc ($started.AddMinutes(10))
+Assert-True "watcher at +10min -> none" ($early.Action -eq "none")
+$late = Invoke-SessionWatcher -StatePath $statePath -LimitMinutes 360 -DryRun -NowUtc ($started.AddMinutes(345))
+Assert-True "watcher at +345min DryRun -> backup" ($late.Action -eq "backup")
+
+Write-Host "== 4. Setup helpers =="
+Assert-True "SESSION minutes default 360" ((Resolve-SessionMinutes -Value "") -eq 360)
+Assert-True "SESSION minutes clamped to 360 max" ((Resolve-SessionMinutes -Value "9999") -eq 360)
+Assert-True "SESSION minutes clamped to 60 min floor" ((Resolve-SessionMinutes -Value "30") -eq 60)
+Assert-Throws "non-numeric SESSION minutes throws a clear error" { $null = Resolve-SessionMinutes -Value "abc" }
+Assert-Throws "short password rejected" { Test-StrongPassword -Password "short" }
+Assert-Throws "single-class password rejected" { Test-StrongPassword -Password "alllowercase12" }
+$strongOk = $true
+try { Test-StrongPassword -Password "Str0ng!Passw0rd" } catch { $strongOk = $false }
+Assert-True "strong password accepted" $strongOk
+
+$env:RDP_PASSWORD = "Str0ng!Passw0rd"
+$protected = Protect-LogText -Text "the password is Str0ng!Passw0rd ok" -SecretValues @("Str0ng!Passw0rd")
+Assert-True "Protect-LogText redacts secrets" ($protected -notmatch "Str0ng")
+[Environment]::SetEnvironmentVariable("RDP_PASSWORD", $null, "Process")
+
+Write-Host "== 5. Backup / restore round-trip =="
+$srcDir = Join-Path $testRoot "src\PennyData"
+New-Item -ItemType Directory -Path (Join-Path $srcDir "docs") -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $srcDir "notes.txt") -Value "penny-data-v1" -Encoding UTF8
+Set-Content -LiteralPath (Join-Path $srcDir "docs\plan.txt") -Value "backup-me" -Encoding UTF8
+$remote = Join-Path $testRoot "remote"
+
+$dry = Invoke-PennyBackup -SourcePaths @($srcDir) -RemotePath $remote -DryRun
+Assert-True "backup -DryRun creates nothing" (-not (Test-Path -LiteralPath $remote))
+
+$backup = Invoke-PennyBackup -SourcePaths @($srcDir) -RemotePath $remote `
+    -StageRoot (Join-Path $testRoot "stage1") -Timestamp "20260101-120000"
+Assert-True "backup archive stored at remote" (Test-Path -LiteralPath (Join-Path $remote "penny-backup-20260101-120000.zip"))
+Assert-True "backup sidecar stored" (Test-Path -LiteralPath (Join-Path $remote "penny-backup-20260101-120000.zip.sha256"))
+Assert-True "backup copied 2 files" ($backup.FileCount -eq 2)
+
+# Mutate source, then restore into a fresh tree and compare contents.
+Set-Content -LiteralPath (Join-Path $srcDir "notes.txt") -Value "changed-after-backup" -Encoding UTF8
+$restoreRoot = Join-Path $testRoot "restored"
+$restore = Invoke-PennyRestore -RemotePath $remote -DestinationRoot $restoreRoot
+Assert-True "restore reports 2 files" ($restore.Restored -eq 2)
+$restoredNotes = Get-Content -LiteralPath (Join-Path $restoreRoot "PennyData\notes.txt") -Raw
+Assert-True "restored content matches backup (not mutated source)" ($restoredNotes.Trim() -eq "penny-data-v1")
+
+# Corruption must be detected by the sidecar check before anything restores.
+$remoteBad = Join-Path $testRoot "remote-bad"
+New-Item -ItemType Directory -Path $remoteBad -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $remote "penny-backup-20260101-120000.zip") -Destination $remoteBad
+Copy-Item -LiteralPath (Join-Path $remote "penny-backup-20260101-120000.zip.sha256") -Destination $remoteBad
+[System.IO.File]::AppendAllText((Join-Path $remoteBad "penny-backup-20260101-120000.zip"), "x")
+Assert-Throws "corrupted archive is rejected" {
+    $null = Invoke-PennyRestore -RemotePath $remoteBad -DestinationRoot (Join-Path $testRoot "should-not-exist")
+}
+
+Assert-Throws "traversal entry rejected" { Assert-SafeArchiveEntry -EntryPath "PennyData/../../evil.txt" }
+Assert-Throws "drive-letter entry rejected" { Assert-SafeArchiveEntry -EntryPath "C:\evil.txt" }
+$safeOk = $true
+try { Assert-SafeArchiveEntry -EntryPath "PennyData/docs/plan.txt" } catch { $safeOk = $false }
+Assert-True "normal entry accepted" $safeOk
+
+# Retention prune: add an older dummy archive, keep only the newest.
+$dummy = Join-Path $remote "penny-backup-20250101-000000.zip"
+New-Item -ItemType File -Path $dummy -Force | Out-Null
+$null = Invoke-BackupPrune -Remote $remote -Keep 1
+Assert-True "prune removes older archives beyond retention" (-not (Test-Path -LiteralPath $dummy))
+Assert-True "prune keeps the newest archive" (Test-Path -LiteralPath (Join-Path $remote "penny-backup-20260101-120000.zip"))
+
+Write-Host "== 6. Setup -DryRun smoke test (no system changes) =="
+$env:RDP_USER = "pennytest"
+$env:PENNY_STATE_DIR = Join-Path $testRoot "setup-state"
+$setupInfo = Invoke-PennySetup -DryRun -StateDirPath (Join-Path $testRoot "setup-state")
+Assert-True "setup DryRun returns port 3389" ($setupInfo.port -eq 3389)
+Assert-True "setup DryRun returns the configured user" ($setupInfo.username -eq "pennytest")
+Assert-True "setup DryRun writes no connection file" `
+    (-not (Test-Path -LiteralPath (Join-Path $testRoot "setup-state\connection.local.json")))
+
+Write-Host ""
+Write-Host ("RESULT: {0} passed, {1} failed" -f $script:Passed, $script:Failed)
+if ($script:Failed -gt 0) {
+    Write-Host "Failed assertions:" -ForegroundColor Red
+    $script:Failures | ForEach-Object { Write-Host "  - $_" }
+    exit 1
+}
+exit 0

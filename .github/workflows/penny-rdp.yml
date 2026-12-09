@@ -1,0 +1,327 @@
+name: Penny RDP (provisioned VM)
+
+# Control plane only. This workflow NEVER holds an RDP session open on a
+# GitHub-hosted runner (that was the original design and the part that
+# conflicted with GitHub's usage rules). It runs for a few minutes to
+# provision / back up / replace a real cloud VM, then exits.
+# See docs/GITHUB-LIMITS.md.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Operation to run"
+        required: true
+        default: "status"
+        type: choice
+        options:
+          - provision
+          - recreate
+          - status
+          - backup
+          - destroy
+      operator_cidr:
+        description: "Your public IP as CIDR (e.g. 203.0.113.4/32). Overrides the OPERATOR_CIDR repository variable."
+        required: false
+        type: string
+        default: ""
+  # Auto-recreate check. GitHub schedules are best-effort and can be delayed;
+  # the in-guest watcher + hourly backups are the safety net (docs/BACKUP-RESTORE.md).
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: read
+  id-token: write # AWS OIDC - no long-lived AWS keys in secrets
+
+concurrency:
+  group: penny-rdp
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+  TF_DIR: infra/terraform
+  TF_PLUGIN_CACHE_DIR: ${{ github.workspace }}/.terraform-plugin-cache
+
+jobs:
+  control:
+    name: Control plane (short-lived)
+    # Scheduled runs only do work when auto-recreate was explicitly enabled.
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_AUTO_RECREATE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve mode
+        id: mode
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "mode=auto-check" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=${{ inputs.action }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check required configuration (names only, never values)
+        shell: bash
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          missing=0
+          if [ -z "$AWS_REGION" ]; then echo "::error::Repository variable AWS_REGION is not set (e.g. us-east-1). See docs/SECRETS.md"; missing=1; fi
+          if [ -z "$AWS_ROLE_ARN" ]; then echo "::error::Repository variable AWS_ROLE_ARN is not set (OIDC role for this repo). See docs/SECRETS.md"; missing=1; fi
+          if [ -z "$TF_STATE_BUCKET" ]; then echo "::error::Repository variable TF_STATE_BUCKET is not set. See docs/SECRETS.md"; missing=1; fi
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS identity
+        shell: bash
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          echo "AWS account $account / region $AWS_REGION - identity OK."
+          # The account id is not a secret; keys/tokens are never printed.
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Cache Terraform providers
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TF_PLUGIN_CACHE_DIR }}
+          key: terraform-${{ runner.os }}-${{ hashFiles('infra/terraform/.terraform.lock.hcl') }}
+          restore-keys: |
+            terraform-${{ runner.os }}-
+
+      - name: Terraform init / format / validate
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        env:
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${TF_STATE_KEY:-penny-rdp/terraform.tfstate}" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="encrypt=true"
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Check instance age (scheduled auto-recreate)
+        id: auto
+        if: steps.mode.outputs.mode == 'auto-check'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        run: |
+          echo "should_recreate=false" >> "$GITHUB_OUTPUT"
+          instance_id=$(terraform output -raw instance_id 2>/dev/null || true)
+          if [ -z "$instance_id" ] || [ "$instance_id" = "null" ]; then
+            echo "No Penny instance exists yet; nothing to auto-recreate."
+            exit 0
+          fi
+          launch=$(aws ec2 describe-instances --instance-ids "$instance_id" \
+            --query 'Reservations[0].Instances[0].LaunchTime' --output text)
+          age_min=$(( ( $(date +%s) - $(date -d "$launch" +%s) ) / 60 ))
+          limit="${PENNY_SESSION_LIMIT:-360}"
+          threshold=$(( limit - 30 ))
+          echo "Instance age ${age_min} min (limit ${limit} min, recreate threshold ${threshold} min)."
+          if [ "$age_min" -ge "$threshold" ]; then
+            echo "should_recreate=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          PENNY_SESSION_LIMIT: ${{ vars.SESSION_MINUTES }}
+
+      # Best-effort pre-change backup through SSM. A forced backup failure
+      # aborts an explicit `backup` run, but only warns for recreate/destroy
+      # (hourly in-guest backups already exist; see docs/BACKUP-RESTORE.md).
+      - name: Trigger in-guest backup via SSM
+        id: backup
+        if: >-
+          steps.mode.outputs.mode == 'backup' ||
+          steps.mode.outputs.mode == 'recreate' ||
+          steps.mode.outputs.mode == 'destroy' ||
+          steps.auto.outputs.should_recreate == 'true'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        run: |
+          instance_id=$(terraform output -raw instance_id 2>/dev/null || true)
+          bucket=$(terraform output -raw backup_bucket 2>/dev/null || true)
+          if [ -z "$instance_id" ] || [ "$instance_id" = "null" ] || [ -z "$bucket" ]; then
+            echo "::warning::No running instance/bucket found; skipping SSM backup."
+            exit 0
+          fi
+          state=$(aws ec2 describe-instances --instance-ids "$instance_id" \
+            --query 'Reservations[0].Instances[0].State.Name' --output text)
+          if [ "$state" != "running" ]; then
+            echo "::warning::Instance state is '$state' (not running); skipping SSM backup."
+            exit 0
+          fi
+          url=$(aws s3 presign "s3://$bucket/scripts/scripts.zip" --expires-in 900)
+          cmd="\$ErrorActionPreference='Stop'; \$env:PENNY_BACKUP_BUCKET='$bucket'; \$s='C:\\PennyDesk\\scripts'; New-Item -ItemType Directory -Path \$s -Force | Out-Null; Invoke-WebRequest -Uri '$url' -OutFile \"\$env:TEMP\\scripts.zip\" -UseBasicParsing; Expand-Archive -LiteralPath \"\$env:TEMP\\scripts.zip\" -DestinationPath \$s -Force; & (Join-Path \$s 'backup.ps1')"
+          params=$(jq -n --arg cmd "$cmd" '{commands: [$cmd]}')
+          command_id=$(aws ssm send-command --instance-ids "$instance_id" \
+            --document-name "AWS-RunPowerShellScript" \
+            --parameters "$params" \
+            --query 'Command.CommandId' --output text)
+          echo "SSM backup command $command_id sent; waiting..."
+          status="Pending"
+          for _ in $(seq 1 24); do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$instance_id" \
+              --query 'Status' --output text 2>/dev/null || echo "Pending")
+            case "$status" in
+              Success|Failed|Cancelled|TimedOut) break ;;
+            esac
+          done
+          echo "SSM backup status: $status"
+          if [ "$status" != "Success" ]; then
+            aws ssm get-command-invocation --command-id "$command_id" --instance-id "$instance_id" \
+              --query '{Out: StandardOutputContent, Err: StandardErrorContent}' --output text || true
+            if [ "${{ steps.mode.outputs.mode }}" = "backup" ]; then
+              echo "::error::Explicit backup failed (see output above)."
+              exit 1
+            fi
+            echo "::warning::SSM backup did not succeed; continuing with the last hourly backup in s3://$bucket/backups/."
+          fi
+
+      - name: Resolve apply variables
+        id: vars
+        if: >-
+          steps.mode.outputs.mode == 'provision' ||
+          steps.mode.outputs.mode == 'recreate' ||
+          steps.mode.outputs.mode == 'destroy' ||
+          steps.auto.outputs.should_recreate == 'true'
+        shell: bash
+        env:
+          OPERATOR_INPUT: ${{ inputs.operator_cidr }}
+          OPERATOR_VAR: ${{ vars.OPERATOR_CIDR }}
+        run: |
+          cidr="${OPERATOR_INPUT:-$OPERATOR_VAR}"
+          if ! echo "$cidr" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$'; then
+            echo "::error::A valid operator CIDR is required (input or OPERATOR_CIDR variable), e.g. 203.0.113.4/32. Your current public IP /32 is recommended."
+            exit 1
+          fi
+          echo "cidr=$cidr" >> "$GITHUB_OUTPUT"
+
+      - name: Check RDP password secret (presence only)
+        if: >-
+          steps.mode.outputs.mode == 'provision' ||
+          steps.mode.outputs.mode == 'recreate' ||
+          steps.mode.outputs.mode == 'destroy' ||
+          steps.auto.outputs.should_recreate == 'true'
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if [ ${#RDP_PASSWORD} -lt 12 ]; then
+            echo "::error::RDP_PASSWORD secret is missing or shorter than 12 characters. Set it in repository secrets (see docs/SECRETS.md). The value is never printed."
+            exit 1
+          fi
+
+      - name: Provision or recreate the VM (8 GB RAM enforced by Terraform)
+        if: >-
+          (steps.mode.outputs.mode == 'provision' || steps.mode.outputs.mode == 'recreate') ||
+          steps.auto.outputs.should_recreate == 'true'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          OPERATOR_CIDR: ${{ steps.vars.outputs.cidr }}
+          INSTANCE_TYPE: ${{ vars.INSTANCE_TYPE }}
+          SESSION_MINUTES: ${{ vars.SESSION_MINUTES }}
+        run: |
+          args=(
+            -input=false -auto-approve
+            -var="aws_region=$AWS_REGION"
+            -var="instance_type=${INSTANCE_TYPE:-t3.large}"
+            -var="ram_limit_gb=8"
+            -var="operator_cidr=$OPERATOR_CIDR"
+            -var="rdp_password=$RDP_PASSWORD"
+            -var="session_minutes=${SESSION_MINUTES:-360}"
+          )
+          if [ -n "$TS_AUTHKEY" ]; then args+=(-var="tailscale_authkey=$TS_AUTHKEY"); fi
+          if [ "${{ steps.mode.outputs.mode }}" = "recreate" ] || [ "${{ steps.auto.outputs.should_recreate }}" = "true" ]; then
+            terraform apply "${args[@]}" -replace="aws_instance.penny"
+          else
+            terraform apply "${args[@]}"
+          fi
+
+      - name: Destroy the VM (backups in S3 are kept)
+        if: steps.mode.outputs.mode == 'destroy'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          OPERATOR_CIDR: ${{ steps.vars.outputs.cidr }}
+          SESSION_MINUTES: ${{ vars.SESSION_MINUTES }}
+        run: |
+          args=(
+            -input=false -auto-approve
+            -var="aws_region=$AWS_REGION"
+            -var="operator_cidr=$OPERATOR_CIDR"
+            -var="rdp_password=$RDP_PASSWORD"
+            -var="session_minutes=${SESSION_MINUTES:-360}"
+          )
+          if [ -n "$TS_AUTHKEY" ]; then args+=(-var="tailscale_authkey=$TS_AUTHKEY"); fi
+          terraform destroy "${args[@]}"
+
+      - name: Publish connection details (no secrets)
+        if: >-
+          steps.mode.outputs.mode == 'provision' ||
+          steps.mode.outputs.mode == 'recreate' ||
+          steps.mode.outputs.mode == 'status' ||
+          steps.auto.outputs.should_recreate == 'true'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        run: |
+          terraform output -json > "$RUNNER_TEMP/outputs.json"
+          ip=$(jq -r '.public_ip.value // ""' "$RUNNER_TEMP/outputs.json")
+          user=$(jq -r '.rdp_username.value // ""' "$RUNNER_TEMP/outputs.json")
+          port=$(jq -r '.rdp_port.value // 3389' "$RUNNER_TEMP/outputs.json")
+          ram=$(jq -r '.ram_limit_gb.value // 8' "$RUNNER_TEMP/outputs.json")
+          bucket=$(jq -r '.backup_bucket.value // ""' "$RUNNER_TEMP/outputs.json")
+          {
+            echo "## Penny RDP connection"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Status | ready (VM provisioned; first-boot setup takes a few minutes) |"
+            echo "| Address (IP) | $ip |"
+            echo "| Port | $port |"
+            echo "| Username | $user |"
+            echo "| Password | *(not shown - use the RDP_PASSWORD secret value you configured; GitHub masks secrets in logs)* |"
+            echo "| RAM cap | $ram GB (enforced) |"
+            echo "| Backup bucket | s3://$bucket/backups/ |"
+            echo ""
+            echo "Connect with any RDP client to **$ip:$port** as **$user**."
+            echo "If this IP is not yet reachable, wait for first-boot setup (check SSM / instance status) and confirm $ip is inside your OPERATOR_CIDR rule at the security group."
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Plain log lines too, so the run log is self-explanatory.
+          echo "PENNY RDP ready: ip=$ip port=$port username=$user ram=${ram}GB"
+          echo "Password: not displayed (secret; see docs/SECRETS.md)"
+
+      - name: Note for destroy
+        if: steps.mode.outputs.mode == 'destroy'
+        shell: bash
+        run: |
+          {
+            echo "## Penny RDP destroyed"
+            echo "The VM was terminated. Backup archives remain in the S3 backup bucket (lifecycle: 90 days) and can be restored by provisioning again."
+          } >> "$GITHUB_STEP_SUMMARY"

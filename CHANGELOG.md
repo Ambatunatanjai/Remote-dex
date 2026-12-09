@@ -1,0 +1,68 @@
+# Changelog
+
+## Rebuild (this release) — from the `bwpennydesk-rdp-main` reference
+
+### Architecture
+- **Removed**: RDP session hosted on a GitHub-hosted `windows-latest` runner
+  held open by a 360-minute sleep loop until the platform job limit killed it.
+- **Added**: short-lived GitHub Actions control plane (Ubuntu, OIDC to AWS)
+  that provisions/backups/replaces a real EC2 Windows VM via Terraform,
+  then exits. See docs/GITHUB-LIMITS.md for why.
+- Concurrency group and `persist-credentials: false` kept from the original.
+
+### RAM ceiling (new)
+- Terraform allow-lists 8 GiB instance types (`t3.large` default) and
+  requires `ram_limit_gb == 8` at plan time (precondition).
+- Guest assert in `scripts/ram-limit.ps1`: refuses to run on >8 GB hosts,
+  pins WSL2 via `.wslconfig`, and supports Job Object memory limits
+  (`Start-LimitedProcess`, executed in tests).
+
+### Backup / restore / rotation (new)
+- `scripts/backup.ps1`: timestamped zip + manifest (per-file SHA256) +
+  checksum sidecar → S3 (or a local path self-hosted), retention pruning.
+- `scripts/restore.ps1`: sidecar + manifest-hash verification, zip-slip
+  validation, all-or-nothing restore; runs automatically at first boot.
+- `scripts/session-watcher.ps1`: backup at T−30 min, backup+reboot at T;
+  scheduled workflow can also replace the instance, which restores the
+  newest backup. Hourly scheduled backup task as the floor.
+
+### Security fixes vs. the original `setup.ps1`
+- NLA enforced (`UserAuthentication = 1`); the original set `0`.
+- Firewall scoped to `RDP_ALLOWED_CIDR` / security-group CIDR instead of
+  opening 3389 to any source.
+- Password presence/strength validated (≥12 chars, ≥3 character classes,
+  case-sensitive matching); passwords are never printed or stored in files.
+- Tailscale auth key passed via `TS_AUTHKEY` env var, not argv.
+- Hard-coded third-party wallpaper URL removed (now opt-in `PENNY_WALLPAPER_URL`,
+  TLS 1.2, 20 MB cap).
+- `connection.json` (live IP + run id) is no longer committed to git; details
+  go to the run summary and a git-ignored local state file.
+- TLS 1.2 set explicitly where downloads happen.
+
+### Robustness fixes
+- `SESSION_MINUTES` unset/non-numeric now fails with an actionable message
+  instead of a cast error; values clamp to 60–360 with a warning.
+- The original's `git push` of connection info (which also could not work
+  with `persist-credentials: false`) is gone.
+- Scripts are dot-source-safe libraries (`-LibraryOnly`) with a shared
+  `common.ps1`; `setup.ps1 -DryRun` previews every change.
+
+### Workflow
+- Actions are `provision|recreate|status|backup|destroy` (+ scheduled
+  auto-recreate check when `ENABLE_AUTO_RECREATE=true`), timeout 30 min,
+  Terraform pinned to 1.9.8, AWS via OIDC (`AWS_ROLE_ARN` variable), SSM
+  on-demand backup, connection summary prints IP/port/user/status/RAM cap
+  and explicitly not the password.
+
+### Tests (new)
+- `tests/Run-Tests.ps1` — 47 assertions (parse, RAM, Job Object run,
+  watcher matrix, secret redaction, backup/restore round-trip, corruption +
+  traversal rejection, pruning, setup DryRun).
+- Terraform `fmt`/`validate` and workflow YAML parsing were run locally
+  during the rebuild; full AWS provisioning and SSM execution require real
+  account credentials and were therefore not executed here (see README).
+
+## v2 (original reference)
+
+- "SAFE MODE NO ADMIND YA" — original single-script setup on a GitHub-hosted
+  Windows runner with Tailscale exposure and session sleep loop.
