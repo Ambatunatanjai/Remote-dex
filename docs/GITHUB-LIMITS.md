@@ -24,9 +24,10 @@ independent of intent:
 ## The shape used instead (still pure GitHub Actions)
 
 - The **workflow is GitHub Actions**, but `runs-on` is pinned to
-  `[self-hosted, Windows, X64, penny-rdp]`. Your own Windows machine
-  registers as that runner; jobs run for minutes (setup/status/backup/
-  rotate) and exit well inside normal limits.
+  `[self-hosted, Windows, X64]`. Your existing Windows RDP machine
+  registers as that runner (installed as a Windows Service); jobs run
+  for minutes (provision/status/backup/start/stop/restart/maintenance)
+  and exit well inside normal limits, always on that same machine.
 - The **machine is the persistent host**: RDP, scheduled backup tasks
   and the session watcher live in Windows, so the session survives
   between jobs and the hourly/T−30 backups happen even if GitHub is down.
@@ -36,7 +37,7 @@ independent of intent:
 - The **6-hour number is a data-safety policy**, not a platform limit:
   watcher backup at T−30, backup + reboot at T. The machine could run
   longer; the cap is kept because the original requirement asked for it.
-- If no `penny-rdp` runner is online, jobs simply stay queued. The
+- If no `self-hosted` Windows/X64 runner is online, jobs simply stay queued. The
   workflow **never falls back to a GitHub-hosted runner** — that
   fallback is exactly the prohibited pattern, so it was removed rather
   than left as a switch.

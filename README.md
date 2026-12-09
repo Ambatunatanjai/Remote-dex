@@ -6,18 +6,19 @@ from GitHub Actions. **No cloud provider is used anywhere** — no AWS, no
 Terraform, no S3/SSM.
 
 > **How it runs.** The workflow executes on a **self-hosted Windows runner
-> registered to your own machine** (label `penny-rdp`). Your machine is the
-> persistent host: it stays on between workflow runs, so the RDP session
-> lives in Windows services, not in a CI job. Jobs only run
-> setup/status/backup/rotate for a few minutes and exit. There is
+> registered to your existing Windows RDP machine** (labels: `self-hosted`,
+> `Windows`, `X64`). Your machine is the persistent host: it stays on
+> between workflow runs, so the RDP session lives in Windows services,
+> not in a CI job. Jobs only run setup/status/backup/start/stop/restart/
+> maintenance for a few minutes and exit. There is
 > deliberately **no GitHub-hosted fallback**: holding an RDP session on a
 > GitHub-hosted runner would use CI infrastructure as a free VPS, which
 > GitHub's usage rules do not allow (see [docs/GITHUB-LIMITS.md](docs/GITHUB-LIMITS.md)).
 
 ```
-GitHub Actions UI (dispatch: provision / status / backup / rotate)
+GitHub Actions UI (dispatch: provision / status / backup / start / stop / restart / maintenance)
         │
-        ▼   runs-on: [self-hosted, Windows, X64, penny-rdp]
+        ▼   runs-on: [self-hosted, Windows, X64]
 ┌──────────────────────────────────────────────────────────────┐
 │ Your Windows machine (≤ 8 GB RAM host or VM)                 │
 │  ├─ GitHub runner agent (service)                            │
@@ -28,32 +29,20 @@ GitHub Actions UI (dispatch: provision / status / backup / rotate)
 └──────────────────────────────────────────────────────────────┘
 ```
 
-## Provision a fresh Windows VM (AWS, one dispatch)
-
-No VM is created by merely reading this repo — every cloud provider
-requires the account owner to activate an account first (payment method
-included); that step cannot be automated or skipped, and is never faked
-with a GitHub-hosted runner. After that one activation, everything else
-is automated: set the credentials/secrets in
-[docs/PROVISION-VM.md](docs/PROVISION-VM.md), dispatch
-**Provision Windows VM (AWS)** → `provision`, wait for first boot, and
-re-run `status` until the summary shows the measured Tailscale `100.x`
-address. The created VM is Windows Server 2022 on an 8 GiB instance
-(`t3.large` default; Terraform refuses non-8 GiB types), RDP reachable
-only via Tailscale.
-
-## Quick start (your own Windows machine as self-hosted runner)
+## Quick start (your existing Windows RDP machine as self-hosted runner)
 
 Prerequisites: a Windows machine/VM with **at most 8 GB RAM** (or an 8 GB
 VM on a larger host), admin rights, PowerShell 5.1+, and internet access
 for Windows Update / Tailscale if used.
 
-1. Register a **self-hosted runner** on that Windows machine with the
-   label **`penny-rdp`** and install it as a service so it survives reboots:
+1. Register a **self-hosted runner** on that Windows machine and install
+   it as a Windows Service so it starts automatically after every reboot:
    repo *Settings → Actions → Runners → New self-hosted runner* (Windows),
-   then on the machine run the configure command with `--labels penny-rdp`
-   and `.\svc.cmd install` / `.\svc.cmd start`. Details:
-   [docs/SECRETS.md](docs/SECRETS.md).
+   then on the machine run the generated `config.cmd`, followed by
+   `.\svc.cmd install` and `.\svc.cmd start`. No custom label is needed —
+   the workflow targets exactly `[self-hosted, Windows, X64]`, which the
+   runner receives by default. Full steps + service verification +
+   troubleshooting: [docs/SECRETS.md](docs/SECRETS.md).
 2. Set the GitHub secret **`RDP_PASSWORD`** (≥12 chars, ≥3 character
    classes). Optional secret `TS_AUTHKEY`. Optional variables:
    `RDP_ALLOWED_CIDR`, `PENNY_SESSION_MINUTES`, `PENNY_AUTO_ROTATE`,

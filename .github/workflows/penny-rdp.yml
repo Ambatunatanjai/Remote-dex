@@ -1,8 +1,9 @@
 name: Penny RDP (self-hosted)
 
 # Pure GitHub Actions automation, executed on YOUR OWN Windows runner
-# machine (register a self-hosted runner with the label "penny-rdp" - see
-# docs/SECRETS.md). There is deliberately NO GitHub-hosted fallback:
+# machine (register a self-hosted runner on the existing Windows RDP
+# machine - it automatically gets the self-hosted/Windows/X64 labels;
+# see docs/SECRETS.md). There is deliberately NO GitHub-hosted fallback:
 # holding an RDP session on a GitHub-hosted runner is against GitHub's
 # usage rules (docs/GITHUB-LIMITS.md). No cloud provider is used.
 #
@@ -44,7 +45,7 @@ jobs:
     name: Penny machine (self-hosted)
     # Self-hosted ONLY. If no runner with this label is online the job
     # stays queued - it never falls back to a GitHub-hosted runner.
-    runs-on: [self-hosted, Windows, X64, penny-rdp]
+    runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 20
     env:
       CANONICAL_SCRIPTS: C:\PennyDesk\scripts

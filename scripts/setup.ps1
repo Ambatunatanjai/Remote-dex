@@ -2,8 +2,8 @@
 <#
 .SYNOPSIS
   Builds the Penny Windows desktop on a persistent Windows machine/VM
-  that hosts the "penny-rdp" self-hosted GitHub Actions runner. It is NOT
-  run as a long-lived GitHub-hosted job.
+  that hosts the self-hosted GitHub Actions runner (labels: self-hosted,
+  Windows, X64). It is NOT run as a long-lived GitHub-hosted job.
 
 .DESCRIPTION
   Changes versus the original script (see CHANGELOG.md):

@@ -15,25 +15,53 @@ Windows machine. That machine is the RDP host, so it must be:
 1. On GitHub: repo **Settings → Actions → Runners → New self-hosted runner**,
    choose **Windows**, and follow the download steps on the machine
    (you'll extract the runner package into e.g. `C:\actions-runner`).
-2. Configure it with the extra label this workflow requires:
+2. Configure it. **No custom label is required** — a Windows runner
+   automatically receives the labels this workflow targets
+   (`self-hosted`, `Windows`, `X64`):
 
    ```powershell
    cd C:\actions-runner
-   .\config.cmd --url https://github.com/<OWNER>/<REPO> --token <TOKEN> --labels penny-rdp
+   .\config.cmd --url https://github.com/<OWNER>/<REPO> --token <TOKEN>
    ```
 
-3. Install as a service so it restarts with the machine (needed for the
-   rotation/reboot cycle to come back by itself):
+3. Install it as a **Windows Service** so it starts automatically after
+   every reboot (required for the rotation/restart cycle — the machine
+   reboots, the service comes back by itself, the runner reconnects):
 
    ```powershell
    .\svc.cmd install
    .\svc.cmd start
    ```
 
-4. In the GitHub UI the runner should show **Idle** with labels
-   `self-hosted, Windows, X64, penny-rdp`. The workflow targets exactly
-   `[self-hosted, Windows, X64, penny-rdp]` and has **no GitHub-hosted
-   fallback on purpose** (docs/GITHUB-LIMITS.md).
+4. Verify in the GitHub UI: the runner shows **Idle** with labels
+   `self-hosted, Windows, X64`. The workflow targets exactly
+   `[self-hosted, Windows, X64]` and has **no GitHub-hosted fallback on
+   purpose** (docs/GITHUB-LIMITS.md). Every job therefore runs on this
+   same RDP machine.
+
+### Verify the service & troubleshooting
+
+```powershell
+# Service exists, is Automatic, and is Running (also after a reboot):
+Get-Service "actions.runner.*" | Select-Object Name, Status, StartType
+cd C:\actions-runner; .\svc.cmd status
+
+# Runner logs if it is not connecting:
+Get-Content .\_diag\Runner_*.log -Tail 50
+```
+
+- **Runner offline in GitHub UI**: check the service above is Running;
+  check outbound internet/TLS to github.com; re-run `.\config.cmd`
+  only if the runner was removed from GitHub (registration tokens expire
+  quickly — generate a fresh one in Settings → Actions → Runners).
+- **Service won't start after reboot**: confirm you installed with
+  `svc.cmd install` (not just `run.cmd`), the service account can read
+  `C:\actions-runner`, and antivirus isn't quarantining `Runner.Worker.exe`.
+  Event Viewer → Windows Logs → Application has the details.
+- **Jobs stay queued**: no runner with labels `self-hosted, Windows, X64`
+  is online — by design there is no hosted fallback.
+- **RDP unreachable but runner online**: run workflow `status` — it
+  prints the measured Tailscale backend/IP and 3389 listener state.
 
 > If you previously set AWS/Terraform repository variables from the older
 > revision of this project, you can delete them — nothing reads them anymore.

@@ -1,5 +1,23 @@
 # Changelog
 
+## Revision — existing Windows RDP machine as the self-hosted runner (final shape)
+
+- **Removed again, permanently**: the AWS/Terraform provisioning layer
+  (`infra/terraform/`, `provision-vm.yml`, `docs/PROVISION-VM.md`).
+  No cloud provider, no VM creation, no provider credentials are
+  requested or used anywhere in this repository.
+- **Runner labels simplified** to exactly `[self-hosted, Windows, X64]`
+  (the custom `penny-rdp` label requirement is gone; a standard Windows
+  runner registration receives these labels by default). Every job runs
+  on the same existing Windows RDP machine, which registers via the
+  official GitHub self-hosted runner mechanism and is installed as a
+  Windows Service (`svc.cmd install`) so it reconnects automatically
+  after reboots/restarts.
+- Docs: registration + service verification + troubleshooting in
+  `docs/SECRETS.md`; README/GITHUB-LIMITS aligned. The self-hosted
+  workflow, Tailscale access policy, live status and backup/rotation
+  features are unchanged.
+
 ## Revision — Tailscale-only exposure, live status, start/stop/restart
 
 - **Access policy** (`scripts/access-policy.ps1`): port 3389 is never
