@@ -28,7 +28,21 @@ GitHub Actions UI (dispatch: provision / status / backup / rotate)
 └──────────────────────────────────────────────────────────────┘
 ```
 
-## Quick start
+## Provision a fresh Windows VM (AWS, one dispatch)
+
+No VM is created by merely reading this repo — every cloud provider
+requires the account owner to activate an account first (payment method
+included); that step cannot be automated or skipped, and is never faked
+with a GitHub-hosted runner. After that one activation, everything else
+is automated: set the credentials/secrets in
+[docs/PROVISION-VM.md](docs/PROVISION-VM.md), dispatch
+**Provision Windows VM (AWS)** → `provision`, wait for first boot, and
+re-run `status` until the summary shows the measured Tailscale `100.x`
+address. The created VM is Windows Server 2022 on an 8 GiB instance
+(`t3.large` default; Terraform refuses non-8 GiB types), RDP reachable
+only via Tailscale.
+
+## Quick start (your own Windows machine as self-hosted runner)
 
 Prerequisites: a Windows machine/VM with **at most 8 GB RAM** (or an 8 GB
 VM on a larger host), admin rights, PowerShell 5.1+, and internet access

@@ -1,0 +1,288 @@
+name: Provision Windows VM (AWS)
+
+# One-dispatch provisioning of a real Windows VM (8 GiB) on AWS.
+# The VM itself is the persistent RDP host; this workflow is only the
+# control plane (Terraform + SSM) and runs for minutes, never holding a
+# session open. Port 3389 has NO inbound security-group rule: access is
+# via Tailscale only (see docs/PROVISION-VM.md for the one-time account
+# activation this workflow needs, and what it creates).
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Operation"
+        required: true
+        default: "provision"
+        type: choice
+        options:
+          - provision
+          - recreate
+          - status
+          - destroy
+      enable_tailscale:
+        description: "Join the VM to Tailscale (requires TS_AUTHKEY secret). Keep enabled for private RDP access."
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write # only used when AWS_ROLE_ARN (OIDC) is configured
+
+concurrency:
+  group: penny-vm
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+  TF_DIR: infra/terraform
+  TF_PLUGIN_CACHE_DIR: ${{ github.workspace }}/.terraform-plugin-cache
+
+jobs:
+  vm:
+    name: Windows VM control plane
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check AWS credentials are configured (names only)
+        shell: bash
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ] && { [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; }; then
+            echo "::error::No AWS credentials configured. Either set variable AWS_ROLE_ARN (OIDC role) or secrets AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY. See docs/PROVISION-VM.md - an AWS account must be activated by the repo owner first; no workflow can skip that."
+            exit 1
+          fi
+          if [ "${{ inputs.action }}" != "status" ] && [ ${#RDP_PASSWORD} -lt 12 ]; then
+            echo "::error::RDP_PASSWORD secret is missing or shorter than 12 characters (see docs/PROVISION-VM.md). The value is never printed."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (OIDC role)
+        if: vars.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Configure AWS credentials (access key secrets)
+        if: vars.AWS_ROLE_ARN == ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Ensure Terraform state bucket exists
+        id: statebucket
+        shell: bash
+        env:
+          TF_STATE_BUCKET_VAR: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          bucket="${TF_STATE_BUCKET_VAR:-penny-rdp-tfstate-$account}"
+          if aws s3api head-bucket --bucket "$bucket" 2>/dev/null; then
+            echo "State bucket s3://$bucket already exists."
+          else
+            echo "Creating state bucket s3://$bucket in $AWS_REGION ..."
+            if [ "$AWS_REGION" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$bucket" --region "$AWS_REGION" >/dev/null
+            else
+              aws s3api create-bucket --bucket "$bucket" --region "$AWS_REGION" \
+                --create-bucket-configuration LocationConstraint="$AWS_REGION" >/dev/null
+            fi
+            aws s3api put-bucket-versioning --bucket "$bucket" \
+              --versioning-configuration Status=Enabled >/dev/null
+            aws s3api put-bucket-encryption --bucket "$bucket" \
+              --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}' >/dev/null
+            aws s3api put-public-access-block --bucket "$bucket" \
+              --public-access-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true >/dev/null
+          fi
+          echo "bucket=$bucket" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Cache Terraform providers
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TF_PLUGIN_CACHE_DIR }}
+          key: terraform-${{ runner.os }}-${{ hashFiles('infra/terraform/.terraform.lock.hcl') }}
+          restore-keys: |
+            terraform-${{ runner.os }}-
+
+      - name: Terraform init / format / validate
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        env:
+          TF_STATE_KEY: ${{ vars.TF_STATE_KEY }}
+          STATE_BUCKET: ${{ steps.statebucket.outputs.bucket }}
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          terraform init -input=false \
+            -backend-config="bucket=$STATE_BUCKET" \
+            -backend-config="key=${TF_STATE_KEY:-penny-rdp/terraform.tfstate}" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="encrypt=true"
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Provision or recreate the VM (8 GB RAM enforced by Terraform)
+        if: inputs.action == 'provision' || inputs.action == 'recreate'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          ENABLE_TAILSCALE: ${{ inputs.enable_tailscale }}
+          INSTANCE_TYPE: ${{ vars.INSTANCE_TYPE }}
+          RDP_USER: ${{ vars.RDP_USER }}
+          SESSION_MINUTES: ${{ vars.SESSION_MINUTES }}
+        run: |
+          args=(
+            -input=false -auto-approve
+            -var="aws_region=$AWS_REGION"
+            -var="instance_type=${INSTANCE_TYPE:-t3.large}"
+            -var="ram_limit_gb=8"
+            -var="rdp_username=${RDP_USER:-penny}"
+            -var="rdp_password=$RDP_PASSWORD"
+            -var="session_minutes=${SESSION_MINUTES:-360}"
+            -var="enable_tailscale=$ENABLE_TAILSCALE"
+          )
+          if [ -n "$TS_AUTHKEY" ]; then args+=(-var="tailscale_authkey=$TS_AUTHKEY"); fi
+          if [ "${{ inputs.action }}" = "recreate" ]; then
+            terraform apply "${args[@]}" -replace="aws_instance.penny"
+          else
+            terraform apply "${args[@]}"
+          fi
+
+      - name: Destroy the VM
+        if: inputs.action == 'destroy'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          ENABLE_TAILSCALE: ${{ inputs.enable_tailscale }}
+          SESSION_MINUTES: ${{ vars.SESSION_MINUTES }}
+        run: |
+          args=(
+            -input=false -auto-approve
+            -var="aws_region=$AWS_REGION"
+            -var="rdp_password=$RDP_PASSWORD"
+            -var="session_minutes=${SESSION_MINUTES:-360}"
+            -var="enable_tailscale=$ENABLE_TAILSCALE"
+          )
+          if [ -n "$TS_AUTHKEY" ]; then args+=(-var="tailscale_authkey=$TS_AUTHKEY"); fi
+          terraform destroy "${args[@]}"
+
+      # Ask the guest itself for its measured status via SSM. Best-effort
+      # right after provisioning (SSM agent registration + first-boot
+      # setup take minutes): failures here never fail the apply job, and
+      # the summary says plainly when guest status was not captured.
+      - name: Collect guest status via SSM
+        if: inputs.action == 'provision' || inputs.action == 'recreate' || inputs.action == 'status'
+        continue-on-error: true
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        run: |
+          instance_id=$(terraform output -raw instance_id 2>/dev/null || true)
+          bucket=$(terraform output -raw backup_bucket 2>/dev/null || true)
+          if [ -z "$instance_id" ] || [ "$instance_id" = "null" ]; then
+            echo "::warning::No instance in Terraform outputs yet; guest status unavailable."
+            exit 0
+          fi
+          url=$(aws s3 presign "s3://$bucket/scripts/scripts.zip" --expires-in 900)
+          cmd="\$ErrorActionPreference='Stop'; \$s='C:\\PennyDesk\\scripts'; New-Item -ItemType Directory -Path \$s -Force | Out-Null; Invoke-WebRequest -Uri '$url' -OutFile \"\$env:TEMP\\scripts.zip\" -UseBasicParsing; Expand-Archive -LiteralPath \"\$env:TEMP\\scripts.zip\" -DestinationPath \$s -Force; & (Join-Path \$s 'status.ps1')"
+          params=$(jq -n --arg cmd "$cmd" '{commands: [$cmd]}')
+          command_id=""
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            command_id=$(aws ssm send-command --instance-ids "$instance_id" \
+              --document-name "AWS-RunPowerShellScript" --parameters "$params" \
+              --query 'Command.CommandId' --output text 2>/dev/null || true)
+            if [ -n "$command_id" ] && [ "$command_id" != "null" ] && [ "$command_id" != "None" ]; then
+              break
+            fi
+            echo "SSM agent not ready yet (attempt $attempt); waiting 20s..."
+            sleep 20
+          done
+          if [ -z "$command_id" ]; then
+            echo "::warning::Could not send SSM command; guest may still be booting. Re-run with action=status in a few minutes."
+            exit 0
+          fi
+          status="Pending"
+          for _ in $(seq 1 30); do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$instance_id" \
+              --query 'Status' --output text 2>/dev/null || echo "Pending")
+            case "$status" in Success|Failed|Cancelled|TimedOut) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$command_id" --instance-id "$instance_id" \
+            --query 'StandardOutputContent' --output text > "$RUNNER_TEMP/guest-status.txt" 2>/dev/null || true
+          echo "Guest status SSM result: $status"
+          if [ "$status" != "Success" ]; then
+            echo "::warning::Guest status command ended with '$status'. Output (if any) is in the summary step; re-run action=status once first-boot setup finishes."
+          fi
+
+      - name: Publish VM connection details (measured where possible)
+        if: inputs.action == 'provision' || inputs.action == 'recreate' || inputs.action == 'status'
+        working-directory: ${{ env.TF_DIR }}
+        shell: bash
+        run: |
+          terraform output -json > "$RUNNER_TEMP/outputs.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/outputs.json"
+          instance_id=$(jq -r '.instance_id.value // "(none)"' "$RUNNER_TEMP/outputs.json")
+          public_ip=$(jq -r '.public_ip.value // ""' "$RUNNER_TEMP/outputs.json")
+          user=$(jq -r '.rdp_username.value // "(unknown)"' "$RUNNER_TEMP/outputs.json")
+          ram=$(jq -r '.ram_limit_gb.value // 8' "$RUNNER_TEMP/outputs.json")
+          guest=""
+          tailscale_ip=""
+          if [ -s "$RUNNER_TEMP/guest-status.txt" ]; then
+            guest=$(grep -E '^(RAM|RDP|Tailscale|Access|Latest backup)' "$RUNNER_TEMP/guest-status.txt" || true)
+            tailscale_ip=$(grep -oE 'ipv4=[0-9.]+' "$RUNNER_TEMP/guest-status.txt" | head -1 | cut -d= -f2 || true)
+          fi
+          if [ -n "$tailscale_ip" ] && [ "$tailscale_ip" != "ipv4=" ]; then
+            address="$tailscale_ip (Tailscale)"
+          else
+            address="(pending - guest Tailscale IP not captured yet; re-run action=status after first boot)"
+          fi
+          {
+            echo "## Penny Windows VM (AWS) - connection"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Instance ID | $instance_id |"
+            echo "| Instance type / RAM cap | $(jq -r '.instance_type.value // \"?\"' "$RUNNER_TEMP/outputs.json") / ${ram} GB |"
+            echo "| Public IP (not used for RDP - no inbound SG rule) | $public_ip |"
+            echo "| RDP address to use | $address |"
+            echo "| Port | 3389 (via Tailscale only) |"
+            echo "| Username | $user |"
+            echo "| Password | *(not shown - the RDP_PASSWORD secret you configured)* |"
+            echo ""
+            if [ -n "$guest" ]; then
+              echo "### Measured guest status (via SSM)"
+              echo '```'
+              echo "$guest"
+              echo '```'
+            else
+              echo "Guest status was not captured in this run (first boot/SSM registration can take several minutes). Re-run with action=status; until then no connection address is claimed."
+            fi
+            if [ "${{ inputs.action }}" = "recreate" ]; then
+              echo ""
+              echo "**Note:** recreate replaced the instance; its local disk (including C:\\PennyData) does not carry over. Copy data to a network folder first if needed."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "VM instance=$instance_id type=$(jq -r '.instance_type.value // \"?\"' "$RUNNER_TEMP/outputs.json") ram_cap=${ram}GB address=$address user=$user"
