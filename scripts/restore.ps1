@@ -70,23 +70,12 @@ function Resolve-RestoreArchive {
         throw "Backup archive '$name' not found at $Remote. Available: $($names -join ', ')"
     }
 
-    if (-not (Test-IsS3Remote $Remote)) {
-        return [pscustomobject]@{
-            Name = $name
-            LocalPath = (Join-Path $Remote $name)
-            SidecarPath = (Join-Path $Remote "$name.sha256")
-        }
-    }
-    if ([string]::IsNullOrWhiteSpace($DownloadRoot)) {
-        $DownloadRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("penny-restore-" + [guid]::NewGuid().ToString("N"))
-    }
-    Ensure-Directory $DownloadRoot
-    $localZip = Join-Path $DownloadRoot $name
-    & aws s3 cp "$Remote/$name" $localZip | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to download backup $name from $Remote (exit $LASTEXITCODE)." }
-    & aws s3 cp "$Remote/$name.sha256" "$localZip.sha256" 2>$null | Out-Null
+    # Backups live in a local/network folder on this machine, so the
+    # archive is already a local file - no download step exists anymore.
     return [pscustomobject]@{
-        Name = $name; LocalPath = $localZip; SidecarPath = "$localZip.sha256"
+        Name = $name
+        LocalPath = (Join-Path $Remote $name)
+        SidecarPath = (Join-Path $Remote "$name.sha256")
     }
 }
 

@@ -2,7 +2,8 @@
 <#
 .SYNOPSIS
   Creates a timestamped, integrity-checked backup archive and stores it in
-  persistent external storage (S3, or a local directory in self-hosted mode).
+  a persistent folder on this machine (default C:\PennyDesk\backups, or a
+  network/UNC folder you own via PENNY_BACKUP_REMOTE).
 
 .DESCRIPTION
   A backup contains:
@@ -14,10 +15,10 @@
   .sha256 sidecar. Only the newest PENNY_BACKUP_RETENTION archives are kept
   (default 10).
 
-  Transport is selected by -RemotePath / PENNY_BACKUP_REMOTE:
-    s3://bucket/prefix   -> uploaded with the AWS CLI
-    any other local path -> copied to that directory (self-hosted servers,
-                            and the place where the round-trip test runs)
+  Destination is selected by -RemotePath / PENNY_BACKUP_REMOTE: a local
+  folder or a UNC/network path on infrastructure you own. The folder must
+  live on a disk that survives reboots and job ends (this machine's own
+  persistent disk qualifies; a network folder is better if the host dies).
 
   Run with -DryRun to preview the plan without writing anything.
 #>
@@ -48,14 +49,7 @@ function Resolve-BackupRemote {
     if (-not [string]::IsNullOrWhiteSpace($Requested)) { return $Requested }
     $remote = Get-EnvOrDefault -Name "PENNY_BACKUP_REMOTE" -Default ""
     if (-not [string]::IsNullOrWhiteSpace($remote)) { return $remote }
-    $bucket = Get-EnvOrDefault -Name "PENNY_BACKUP_BUCKET" -Default ""
-    if (-not [string]::IsNullOrWhiteSpace($bucket)) { return "s3://$bucket/backups" }
     return "C:\PennyDesk\backups"
-}
-
-function Test-IsS3Remote {
-    param([Parameter(Mandatory = $true)][string]$Remote)
-    return $Remote.StartsWith("s3://", [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Get-BackupRetention {
@@ -68,21 +62,13 @@ function Get-BackupRetention {
 function Get-RemoteArchiveNames {
     <# Names of penny-backup-*.zip archives at the remote, newest first. #>
     param([Parameter(Mandatory = $true)][string]$Remote)
-    if (Test-IsS3Remote $Remote) {
-        $output = & aws s3 ls $Remote 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "aws s3 ls failed for backup prefix (exit $LASTEXITCODE)." }
-        $names = @($output | ForEach-Object {
-            if ($_ -match '(\S+\.zip)\s*$') { $Matches[1] }
-        })
-        return @($names | Sort-Object -Descending)
-    }
     if (-not (Test-Path -LiteralPath $Remote)) { return @() }
     $files = Get-ChildItem -LiteralPath $Remote -Filter "penny-backup-*.zip" -File
     return @($files | Sort-Object -Property Name -Descending | ForEach-Object { $_.Name })
 }
 
 function Invoke-BackupPrune {
-    <# Keeps only the newest $Keep archives at the remote. Local dirs only in tests; S3 via aws s3 rm. #>
+    <# Keeps only the newest $Keep archives at the remote folder. #>
     param(
         [Parameter(Mandatory = $true)][string]$Remote,
         [int]$Keep = 0
@@ -92,14 +78,8 @@ function Invoke-BackupPrune {
     if ($names.Count -le $Keep) { return @() }
     $removed = @()
     foreach ($stale in ($names | Select-Object -Skip $Keep)) {
-        if (Test-IsS3Remote $Remote) {
-            & aws s3 rm "$Remote/$stale" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Failed to prune old backup $stale (exit $LASTEXITCODE)." }
-            & aws s3 rm "$Remote/$stale.sha256" 2>$null | Out-Null
-        } else {
-            Remove-Item -LiteralPath (Join-Path $Remote $stale) -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath (Join-Path $Remote "$stale.sha256") -Force -ErrorAction SilentlyContinue
-        }
+        Remove-Item -LiteralPath (Join-Path $Remote $stale) -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $Remote "$stale.sha256") -Force -ErrorAction SilentlyContinue
         $removed += $stale
     }
     return $removed
@@ -213,17 +193,9 @@ function Invoke-PennyBackup {
         $sidecarPath = "$zipPath.sha256"
         Set-Content -LiteralPath $sidecarPath -Value ("{0}  {1}" -f $hash, $archiveName) -Encoding ASCII
 
-        if (Test-IsS3Remote $remote) {
-            Write-Host "Uploading $archiveName to $remote ..."
-            & aws s3 cp $zipPath "$remote/$archiveName" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Backup upload failed (aws exit $LASTEXITCODE). Archive kept locally at $zipPath" }
-            & aws s3 cp $sidecarPath "$remote/$archiveName.sha256" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Backup checksum upload failed (aws exit $LASTEXITCODE)." }
-        } else {
-            Ensure-Directory $remote
-            Copy-Item -LiteralPath $zipPath -Destination (Join-Path $remote $archiveName) -Force
-            Copy-Item -LiteralPath $sidecarPath -Destination (Join-Path $remote "$archiveName.sha256") -Force
-        }
+        Ensure-Directory $remote
+        Copy-Item -LiteralPath $zipPath -Destination (Join-Path $remote $archiveName) -Force
+        Copy-Item -LiteralPath $sidecarPath -Destination (Join-Path $remote "$archiveName.sha256") -Force
 
         $pruned = @(Invoke-BackupPrune -Remote $remote)
         foreach ($p in $pruned) { Write-Host "[PENNY] pruned old backup $p (retention: newest $(Get-BackupRetention))" }

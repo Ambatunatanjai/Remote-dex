@@ -7,9 +7,9 @@
   The ceiling is enforced in three independent layers, so it is not merely
   printed information:
 
-  1. Provisioning layer (infrastructure as code): the cloud instance type is
-     validated to expose at most 8 GiB (see infra/terraform/variables.tf) or
-     the self-hosted host runs the desktop inside a VM capped at 8 GB.
+  1. Host layer: the self-hosted runner machine/VM itself has at most
+     8 GB RAM (docs/SECRETS.md) - the workflow refuses to proceed otherwise
+     because it runs this file before any setup.
   2. Guest layer (this file): the running guest asserts that its total
      physical RAM does not exceed the cap and refuses to continue otherwise.
   3. Workload layer: WSL2 is pinned with .wslconfig (memory=8GB) and child
@@ -66,7 +66,7 @@ function Get-TotalPhysicalRamMB {
 }
 
 function Test-WithinRamLimit {
-    <# 2 % tolerance absorbs firmware-reported page rounding on cloud VMs. #>
+    <# 2 % tolerance absorbs firmware-reported page rounding on virtualised hosts. #>
     param(
         [Parameter(Mandatory = $true)][double]$TotalMB,
         [AllowNull()][AllowEmptyString()][string]$LimitValue = ""

@@ -1,29 +1,25 @@
 # Prerequisites
 
-## GitHub side (control plane only — see docs/GITHUB-LIMITS.md)
-- Repository variables: `AWS_REGION`, `AWS_ROLE_ARN`, `TF_STATE_BUCKET`,
-  `OPERATOR_CIDR` (details: docs/SECRETS.md)
-- Repository secret: `RDP_PASSWORD` (optional: `TS_AUTHKEY`)
-- No dependency on GitHub-hosted Windows runners or long jobs.
+## Your Windows machine (the Penny host + runner)
+- Windows 10/11 or Windows Server, PowerShell 5.1+, local admin rights
+- **At most 8 GB RAM** visible to the runner environment — use an 8 GB VM
+  if the physical host has more (the workflow's RAM check enforces this)
+- The GitHub Actions runner agent installed as a Windows service with
+  label `penny-rdp` (registration steps: docs/SECRETS.md)
+- Always-on power/network suitable for a server you log into remotely
+- A persistent backup folder: the machine's own disk
+  (`C:\PennyDesk\backups`, default) or a network/UNC share you own
 
-## AWS side (default path)
-- IAM OIDC provider for `token.actions.githubusercontent.com`
-- A deployer role assumable only from this repo (docs/SECRETS.md)
-- An S3 bucket for Terraform state (created once, versioned/encrypted)
-- Run permissions for Terraform-managed resources: EC2, S3 (state + backups),
-  SSM parameters under `/penny-rdp/*`, IAM role/policy/profile for the instance role
+## GitHub side
+- Secret: `RDP_PASSWORD` (optional: `TS_AUTHKEY`)
+- Optional variables: `RDP_ALLOWED_CIDR`, `RDP_USER`,
+  `PENNY_SESSION_MINUTES`, `PENNY_AUTO_ROTATE`, `BACKUP_REMOTE`
+  (full table: docs/SECRETS.md)
+- No cloud provider account, no Terraform, no AWS anything
 
-## VM / guest side
-- Windows Server 2022 (AMI resolved via SSM `/aws/service/ami-windows-latest/...`)
-- Instance with exactly 8 GiB RAM (Terraform enforces an allow-list of types)
-- PowerShell 5.1+ (in-box), ability to install the AWS CLI at first boot
-- Internet egress for Windows Update, S3, SSM, AWS CLI install (and Tailscale if configured)
-
-## Self-hosted alternative
-- Your own Windows host/VM with at most 8 GB total RAM (or an 8 GB VM on a larger host)
-- PowerShell 5.1+, admin rights, a backup target that survives the host
-  (network share or S3 via AWS CLI)
+## Optional
+- Tailscale: a tailnet + auth key (`TS_AUTHKEY` secret) to reach the
+  machine without exposing 3389, or rely on the CIDR-scoped firewall rule
 
 ## Local development
-- PowerShell 5.1+ to run `tests/Run-Tests.ps1`
-- Terraform >= 1.5 for `infra/terraform` fmt/validate (the workflow pins 1.9.8)
+- PowerShell 5.1+ to run `tests/Run-Tests.ps1` (46 assertions, no Pester needed)

@@ -1,6 +1,33 @@
 # Changelog
 
-## Rebuild (this release) — from the `bwpennydesk-rdp-main` reference
+## Revision — GitHub Actions self-hosted only, no cloud provider
+
+- **Removed**: the entire AWS/Terraform layer (`infra/terraform/`, S3, SSM,
+  OIDC deployer role, EC2 bootstrap). `git rm`'d; nothing in the repo
+  provisions or talks to any cloud provider anymore.
+- **Workflow rewritten** (`penny-rdp.yml`): pure GitHub Actions pinned to
+  `[self-hosted, Windows, X64, penny-rdp]` with **no GitHub-hosted fallback**
+  (no `windows-latest`). Actions are `provision/status/backup/rotate`;
+  jobs run setup/backup/status in minutes and exit; scripts are staged to
+  the canonical `C:\PennyDesk\scripts` on the runner machine so the local
+  scheduled tasks keep working between jobs.
+- **Backups** now go to a persistent folder on the runner machine
+  (`C:\PennyDesk\backups` default, or a network/UNC path via
+  `BACKUP_REMOTE`). The S3 transports were removed from `backup.ps1` /
+  `restore.ps1`; restore is a purely local-file operation now.
+- **Rotation** is local: hourly task + watcher (backup at T−30, backup +
+  reboot at T) on the persistent machine; the runner service is installed
+  to restart with Windows. The scheduled GitHub age-check is gone because
+  local tasks are strictly more reliable than best-effort cron.
+- Docs/config rewritten accordingly (`README.md`, `docs/SECRETS.md`
+  self-hosted-runner registration, `docs/BACKUP-RESTORE.md`,
+  `docs/GITHUB-LIMITS.md`, `REQUIREMENTS.md`). Old AWS repository
+  variables are ignored and can be deleted in GitHub settings.
+- Tests: same suite, now 46 assertions (bootstrap parse target removed;
+  no cloud
+  references remain in scripts).
+
+## Rebuild (previous release) — from the `bwpennydesk-rdp-main` reference
 
 ### Architecture
 - **Removed**: RDP session hosted on a GitHub-hosted `windows-latest` runner

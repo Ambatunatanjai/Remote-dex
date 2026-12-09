@@ -2,8 +2,8 @@
 <#
 .SYNOPSIS
   Builds the Penny Windows desktop on a persistent Windows machine/VM
-  (own VPS, self-hosted runner host, or a cloud VM provisioned by
-  infra/terraform). It is NOT run as a long-lived GitHub-hosted job.
+  that hosts the "penny-rdp" self-hosted GitHub Actions runner. It is NOT
+  run as a long-lived GitHub-hosted job.
 
 .DESCRIPTION
   Changes versus the original script (see CHANGELOG.md):
@@ -88,6 +88,13 @@ function New-PennyDirectories {
 }
 
 function Set-DesktopAccount {
+    # The password necessarily arrives as a plain string (GitHub secret ->
+    # environment). It is converted to SecureString immediately below for
+    # New-LocalUser, never logged, and never written to disk by this script.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSAvoidUsingUsernameAndPasswordParams", "",
+        Justification = "Secret arrives as an env string by design; see comment above.")]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSAvoidUsingConvertToSecureStringWithPlainText", "",
+        Justification = "Required boundary conversion; the SecureString result is used only for New-LocalUser/Set-LocalUser.")]
     param(
         [Parameter(Mandatory = $true)][string]$User,
         # AllowEmptyString: -DryRun previews must work without a real password;
@@ -224,13 +231,6 @@ function Get-PrimaryIpv4 {
     param([AllowNull()][AllowEmptyString()][string]$TailscaleIp = "")
     if (-not [string]::IsNullOrWhiteSpace($TailscaleIp)) { return $TailscaleIp }
     try {
-        $token = (Invoke-WebRequest -Uri "http://169.254.169.254/latest/api/token" -Method Put `
-            -Headers @{ "X-aws-ec2-metadata-token-ttl-seconds" = "60" } -UseBasicParsing -TimeoutSec 3).Content
-        $public = (Invoke-WebRequest -Uri "http://169.254.169.254/latest/meta-data/public-ipv4" `
-            -Headers @{ "X-aws-ec2-metadata-token" = $token } -UseBasicParsing -TimeoutSec 3).Content
-        if ($public) { return ([string]$public).Trim() }
-    } catch { }
-    try {
         $addr = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
             Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } |
             Select-Object -First 1
@@ -298,7 +298,7 @@ function Publish-ConnectionInfo {
         started_at     = $started.ToString("o")
         expires_at     = $expires.ToString("o")
         rotation_after = "backup + reboot/recreate at expiry; see docs/BACKUP-RESTORE.md"
-        password_note  = "Password is the RDP_PASSWORD secret / SSM value you configured. It is never printed or stored in this file."
+        password_note  = "Password is the RDP_PASSWORD secret you configured in GitHub. It is never printed or stored in this file."
     }
     if (-not $DryRun) {
         Ensure-Directory $StateDirPath
@@ -344,7 +344,7 @@ function Invoke-PennySetup {
         # Machine-wide settings so scheduled tasks (SYSTEM) inherit them.
         [Environment]::SetEnvironmentVariable("PENNY_RAM_LIMIT_GB", [string](Get-RamLimitGB), "Machine")
         foreach ($pair in @(
-            @("PENNY_BACKUP_REMOTE", ""), @("PENNY_BACKUP_BUCKET", ""),
+            @("PENNY_BACKUP_REMOTE", ""),
             @("PENNY_SESSION_MINUTES", ""), @("PENNY_AUTO_ROTATE", "")
         )) {
             $current = [Environment]::GetEnvironmentVariable($pair[0], "Process")
@@ -361,7 +361,7 @@ function Invoke-PennySetup {
     }
     if (-not $DryRun) {
         if ([string]::IsNullOrWhiteSpace($password)) {
-            throw "RDP_PASSWORD is not set. Provide it via the environment/SSM (never hard-code it in the repo)."
+            throw "RDP_PASSWORD is not set. Provide it via the GitHub secret / environment (never hard-code it in the repo)."
         }
         Test-StrongPassword -Password $password
     }

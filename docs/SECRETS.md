@@ -1,83 +1,66 @@
-# GitHub configuration: variables & secrets
+# Configuration: self-hosted runner, variables & secrets
 
-The workflow uses **OIDC** to talk to AWS, so there are no long-lived AWS keys
-anywhere. Repository *variables* hold non-sensitive configuration;
-*secrets* hold values that must never be printed.
+There is **no cloud provider** in this project. The workflow runs on a
+GitHub Actions **self-hosted runner** that you register on your own
+Windows machine. That machine is the RDP host, so it must be:
 
-> Rule enforced throughout this project: **secrets are masked by GitHub in
-> logs, and the scripts additionally never echo them.** If you see `***` in a
-> log, that is GitHub masking a secret you supplied — by design.
+- Windows 10/11 or Windows Server, PowerShell 5.1+, admin rights,
+- **at most 8 GB RAM** in the environment the runner sees (run it inside
+  an 8 GB VM if the physical host has more),
+- left powered on (it's your server now), with an uninterruptible-enough
+  connection for your use.
 
-## Repository variables (Settings → Secrets and variables → Actions → Variables)
+## 1. Register the runner (once, on the Windows machine)
+
+1. On GitHub: repo **Settings → Actions → Runners → New self-hosted runner**,
+   choose **Windows**, and follow the download steps on the machine
+   (you'll extract the runner package into e.g. `C:\actions-runner`).
+2. Configure it with the extra label this workflow requires:
+
+   ```powershell
+   cd C:\actions-runner
+   .\config.cmd --url https://github.com/<OWNER>/<REPO> --token <TOKEN> --labels penny-rdp
+   ```
+
+3. Install as a service so it restarts with the machine (needed for the
+   rotation/reboot cycle to come back by itself):
+
+   ```powershell
+   .\svc.cmd install
+   .\svc.cmd start
+   ```
+
+4. In the GitHub UI the runner should show **Idle** with labels
+   `self-hosted, Windows, X64, penny-rdp`. The workflow targets exactly
+   `[self-hosted, Windows, X64, penny-rdp]` and has **no GitHub-hosted
+   fallback on purpose** (docs/GITHUB-LIMITS.md).
+
+> If you previously set AWS/Terraform repository variables from the older
+> revision of this project, you can delete them — nothing reads them anymore.
+
+## 2. Repository variables (Settings → Secrets and variables → Actions → Variables)
 
 | Variable | Required | Example | Purpose |
 |---|---|---|---|
-| `AWS_REGION` | yes | `us-east-1` | Region for the VM, bucket and SSM parameters. |
-| `AWS_ROLE_ARN` | yes | `arn:aws:iam::123456789012:role/penny-rdp-deployer` | IAM role the workflow may assume via OIDC. |
-| `TF_STATE_BUCKET` | yes | `my-org-tfstate` | Existing S3 bucket holding Terraform state (create it once, block public access, enable versioning + encryption). |
-| `TF_STATE_KEY` | no | `penny-rdp/terraform.tfstate` | State key inside that bucket. |
-| `OPERATOR_CIDR` | yes* | `203.0.113.4/32` | Your current public IP as CIDR. Only this source can reach RDP. Find yours with e.g. `curl ifconfig.me` and add `/32`. *Can be supplied per-run in the `operator_cidr` dispatch input instead. |
-| `INSTANCE_TYPE` | no | `t3.large` | Must be an 8 GiB type (see `infra/terraform/variables.tf`). Default `t3.large`. |
-| `SESSION_MINUTES` | no | `360` | Rotation deadline (60–360). Auto-recreate threshold = this − 30 min. |
-| `ENABLE_AUTO_RECREATE` | no | `true` | Enables the scheduled (every 30 min) age check that recreates the VM near the deadline. Scheduled GitHub runs are best-effort/delayable — the in-guest watcher is the safety net. |
+| `RDP_ALLOWED_CIDR` | recommended | `203.0.113.4/32` | Your current public IP as CIDR; only this source may reach TCP 3389. Can also be given per-run in the `allowed_cidr` dispatch input. Find yours with e.g. `curl ifconfig.me` and add `/32`. |
+| `RDP_USER` | no | `penny` | Windows username created by setup. Default `penny`. |
+| `PENNY_SESSION_MINUTES` | no | `360` | Rotation deadline in minutes (60–360). Watcher backs up at T−30 and reboots at T. |
+| `PENNY_AUTO_ROTATE` | no | `1` | `1` = watcher may reboot the machine at T. Default in the workflow: `1`. |
+| `BACKUP_REMOTE` | no | `\\nas\share\penny-backups` | Persistent backup folder (local path or UNC share you own). Default `C:\PennyDesk\backups` on the runner machine's disk. |
 
-## Repository secrets (Settings → Secrets and variables → Actions → Secrets)
+## 3. Repository secrets (Settings → Secrets and variables → Actions → Secrets)
 
 | Secret | Required | Notes |
 |---|---|---|
-| `RDP_PASSWORD` | yes for provision/recreate/destroy | ≥12 chars, mix at least 3 of upper/lower/digit/symbol. Stored by Terraform into SSM SecureString `/penny-rdp/rdp-password`; the guest reads it at boot. **It is displayed nowhere**: not in logs, not in the run summary, not in repo files. To connect, use exactly the value you set here. |
-| `TS_AUTHKEY` | optional | Tailscale auth key. Stored in SSM SecureString; passed to `tailscale up` via the `TS_AUTHKEY` environment variable, never as a command-line argument. |
+| `RDP_PASSWORD` | yes for `provision` | ≥12 chars, mix at least 3 of upper/lower/digit/symbol. Used once by setup to create/reset the RDP account. **Displayed nowhere** — not in logs, not in the run summary, not in files. To connect, use exactly the value you set here. Rotating = change the secret and run `provision` again. |
+| `TS_AUTHKEY` | optional | Tailscale auth key, passed to Tailscale via the `TS_AUTHKEY` environment variable (never as a command-line argument). Leave unset to skip Tailscale. |
 
-## One-time AWS setup
+> GitHub masks secrets in logs (`***`) and this project's scripts
+> additionally never echo them. If a value ever appears unmasked in a log
+> of this workflow, treat that as a bug and report it.
 
-1. **Terraform state bucket** (once):
-   ```bash
-   aws s3 mb s3://my-org-tfstate --region us-east-1
-   aws s3api put-bucket-versioning --bucket my-org-tfstate \
-     --versioning-configuration Status=Enabled
-   aws s3api put-public-access-block --bucket my-org-tfstate \
-     --public-access-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-   ```
-2. **OIDC deployer role** trusted only from this repository. Trust policy pattern:
+## 4. Run it
 
-   ```json
-   {
-     "Version": "2012-10-17",
-     "Statement": [{
-       "Effect": "Allow",
-       "Principal": { "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com" },
-       "Action": "sts:AssumeRoleWithWebIdentity",
-       "Condition": {
-         "StringEquals": {
-           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-           "token.actions.githubusercontent.com:sub": "repo:<OWNER>/<REPO>:ref:refs/heads/main"
-         }
-       }
-     }]
-   }
-   ```
-
-   Scope `sub` to the branch you actually dispatch from; replace `<ACCOUNT_ID>`, `<OWNER>` and `<REPO>`.
-
-   The role needs permissions for what Terraform manages: EC2 instance/SG/tag
-   operations, S3 bucket+object operations on the state bucket and on
-   `penny-rdp-backups-<account>` (plus any custom `backup_bucket`), SSM
-   `Put/GetParameter` under `/penny-rdp/*`, IAM role/policy/instance-profile
-   create+attach for the instance role, `sts:GetCallerIdentity`, and
-   `ec2:Describe*`. Review and narrow this policy to your account before
-   production use; do not hand the workflow `AdministratorAccess` by habit.
-
-3. Set the variables/secrets above, then dispatch **Penny RDP (provisioned VM) → provision**.
-
-## If you forgot the RDP password
-
-It lives only in SSM SecureString `/penny-rdp/rdp-password` (and in your
-secret manager). Read it back deliberately, e.g.:
-
-```bash
-aws ssm get-parameter --name /penny-rdp/rdp-password --with-decryption \
-  --query Parameter.Value --output text
-```
-
-Rotating it = update the `RDP_PASSWORD` secret and run **recreate** (or
-`terraform apply`); the new VM reads the new value at boot.
+Dispatch **Penny RDP (self-hosted)** → action `provision`. The summary
+prints IP, port, username, status and RAM cap. Then connect any RDP
+client to `<IP>:3389`.

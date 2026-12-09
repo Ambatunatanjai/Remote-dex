@@ -41,8 +41,7 @@ foreach ($n in @("PENNY_RAM_LIMIT_GB", "PENNY_SESSION_MINUTES", "SESSION_MINUTES
 }
 
 Write-Host "== 1. PowerShell parse check (all scripts) =="
-$parseTargets = @(Get-ChildItem -LiteralPath (Join-Path $root "scripts") -Filter "*.ps1" -File) +
-                @(Get-Item -LiteralPath (Join-Path $root "infra\terraform\templates\bootstrap.ps1"))
+$parseTargets = @(Get-ChildItem -LiteralPath (Join-Path $root "scripts") -Filter "*.ps1" -File)
 foreach ($file in $parseTargets) {
     $tokens = $null; $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)

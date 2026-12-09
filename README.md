@@ -1,98 +1,94 @@
-# BWPennyDesk RDP — rebuilt
+# BWPennyDesk RDP — GitHub Actions + self-hosted runner
 
 A Windows RDP desktop (“Penny”) with a hard **8 GB RAM ceiling**, hourly +
-pre-expiry **off-VM backups**, and **restore-on-recreate**, driven from
-GitHub Actions.
+pre-expiry **backups**, and **rotation/reboot recovery**, driven entirely
+from GitHub Actions. **No cloud provider is used anywhere** — no AWS, no
+Terraform, no S3/SSM.
 
-> **Architecture in one paragraph.** GitHub Actions is now only a
-> short-lived *control plane*: it authenticates to AWS with OIDC, runs
-> Terraform for a few minutes, and exits. The RDP session itself runs on a
-> real EC2 Windows VM (8 GiB instance type) that you own. Backups stream to
-> an S3 bucket that survives instance replacement, and a fresh VM restores
-> the newest backup at first boot. This replaces the original design —
-> a 360-minute sleep loop on a GitHub-hosted Windows runner — which used
-> CI runners as a free RDP host. See [docs/GITHUB-LIMITS.md](docs/GITHUB-LIMITS.md).
+> **How it runs.** The workflow executes on a **self-hosted Windows runner
+> registered to your own machine** (label `penny-rdp`). Your machine is the
+> persistent host: it stays on between workflow runs, so the RDP session
+> lives in Windows services, not in a CI job. Jobs only run
+> setup/status/backup/rotate for a few minutes and exit. There is
+> deliberately **no GitHub-hosted fallback**: holding an RDP session on a
+> GitHub-hosted runner would use CI infrastructure as a free VPS, which
+> GitHub's usage rules do not allow (see [docs/GITHUB-LIMITS.md](docs/GITHUB-LIMITS.md)).
 
 ```
-GitHub Actions (ubuntu, minutes)          AWS account (yours)
-┌─────────────────────────────┐           ┌──────────────────────────────────┐
-│ dispatch: provision /       │  OIDC     │ EC2 Windows VM · t3.large · 8GB  │
-│  recreate / backup / status │ ────────► │  ├─ RDP :3389 (NLA, your CIDR)   │
-│ terraform apply · SSM backup│           │  ├─ setup.ps1 + watcher + hourly │
-└─────────────────────────────┘           │  └─ C:\PennyData                 │
-                                          │ S3 bucket (persistent)           │
-                                          │  ├─ backups/*.zip (+sha256)      │
-                                          │  └─ scripts/scripts.zip          │
-                                          └──────────────────────────────────┘
+GitHub Actions UI (dispatch: provision / status / backup / rotate)
+        │
+        ▼   runs-on: [self-hosted, Windows, X64, penny-rdp]
+┌──────────────────────────────────────────────────────────────┐
+│ Your Windows machine (≤ 8 GB RAM host or VM)                 │
+│  ├─ GitHub runner agent (service)                            │
+│  ├─ scripts/setup.ps1 → RDP + NLA + scoped firewall          │
+│  ├─ C:\PennyData                 (your files)                │
+│  ├─ scheduled tasks: hourly backup + session watcher (5 min) │
+│  └─ C:\PennyDesk\backups         (persistent on this disk)   │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-## Quick start (AWS path)
+## Quick start
 
-Prerequisites: an AWS account, a GitHub repo with this code, Terraform ≥1.5
-(locally only if you run it by hand — the workflow installs it).
+Prerequisites: a Windows machine/VM with **at most 8 GB RAM** (or an 8 GB
+VM on a larger host), admin rights, PowerShell 5.1+, and internet access
+for Windows Update / Tailscale if used.
 
-1. Create the Terraform state bucket once (commands in
-   [docs/SECRETS.md](docs/SECRETS.md#one-time-aws-setup)).
-2. Create the OIDC deployer role trusted from this repo, and set the
-   repository **variables** (`AWS_REGION`, `AWS_ROLE_ARN`,
-   `TF_STATE_BUCKET`, `OPERATOR_CIDR`, optionally `SESSION_MINUTES`,
-   `ENABLE_AUTO_RECREATE=true`) and **secrets** (`RDP_PASSWORD`, optional
-   `TS_AUTHKEY`). Full table: [docs/SECRETS.md](docs/SECRETS.md).
-3. Run the workflow **Penny RDP (provisioned VM)** with action `provision`
-   (set `operator_cidr` input if you didn't set the variable).
+1. Register a **self-hosted runner** on that Windows machine with the
+   label **`penny-rdp`** and install it as a service so it survives reboots:
+   repo *Settings → Actions → Runners → New self-hosted runner* (Windows),
+   then on the machine run the configure command with `--labels penny-rdp`
+   and `.\svc.cmd install` / `.\svc.cmd start`. Details:
+   [docs/SECRETS.md](docs/SECRETS.md).
+2. Set the GitHub secret **`RDP_PASSWORD`** (≥12 chars, ≥3 character
+   classes). Optional secret `TS_AUTHKEY`. Optional variables:
+   `RDP_ALLOWED_CIDR`, `PENNY_SESSION_MINUTES`, `PENNY_AUTO_ROTATE`,
+   `BACKUP_REMOTE`, `RDP_USER`.
+3. Run workflow **Penny RDP (self-hosted)** with action `provision`
+   (fill `allowed_cidr` with your current public IP `/32` if you didn't
+   set the variable).
 4. The run summary shows **IP, port (3389), username, status, RAM cap**.
-   The **password is never printed** — it is the `RDP_PASSWORD` secret you
-   set (GitHub masks secrets; on the VM it exists only in SSM
-   SecureString `/penny-rdp/rdp-password`).
-5. Wait a few minutes for first-boot setup, then connect your RDP client to
-   `<IP>:3389` as that user. Only your `OPERATOR_CIDR` can reach the port.
+   The **password is never printed** — connect with the `RDP_PASSWORD`
+   secret value you set.
+5. Later: `status` re-prints connection info, `backup` runs an on-demand
+   backup now, `rotate` backs up and reboots the machine (runner service
+   resumes automatically; Penny comes back with the same disk).
 
-Later operations on the same workflow: `status` (re-print connection info),
-`backup` (SSM-triggered on-demand backup), `recreate` (backup → replace VM →
-restore), `destroy` (terminate VM; S3 backups are kept 90 days).
+The 6-hour cycle needs no GitHub schedule: local scheduled tasks on the
+machine run the hourly backup and the session watcher (backup at T−30 min,
+backup + reboot at T), even if GitHub is unreachable.
 
 ## The 8 GB RAM ceiling
 
-Enforced at three layers, not printed-and-hoped:
-
-1. **Provisioning**: Terraform only accepts 8 GiB instance types
-   (`t3.large` default) and `ram_limit_gb` must equal 8 — a plan
-   precondition refuses anything else (`infra/terraform/`).
-2. **Guest**: `scripts/setup.ps1` asserts total physical RAM ≤ 8 GB via
-   `ram-limit.ps1` and refuses to configure an oversized host.
+1. **Host layer**: workflow's first script step runs `ram-limit.ps1`,
+   which refuses to continue if the machine reports more than 8 GB.
+2. **Guest layer**: `setup.ps1` asserts again before configuring anything.
 3. **Workloads**: WSL2 is pinned (`memory=8GB` in `.wslconfig`) and child
-   processes can be confined by a Windows Job Object memory limit
-   (`Start-LimitedProcess`).
+   processes can be confined by a Windows Job Object (`Start-LimitedProcess`).
 
-On a self-hosted host: the machine/VM running the desktop must itself have
-≤8 GB (e.g. an 8 GB Hyper-V VM) — the guest check enforces exactly that.
+So run the runner inside a VM with 8 GB assigned when your physical host
+has more — the check measures the environment it runs in.
 
 ## Backup, rotation, restore
 
-- Hourly task + watcher backup at T−30 min + on-demand SSM backup.
-- Archives (+SHA256 sidecars, manifest) in S3, newest 10 kept, 90-day lifecycle.
-- At the deadline (default 360 min): backup → reboot; the workflow can also
-  replace the instance (`-replace`), and the new VM restores the newest
-  backup during first boot.
-- Details, scope, manual restore commands, and the honest caveat about
-  GitHub schedule delays: [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md).
-
-## Self-hosted path (no AWS)
-
-Same guest scripts on your own Windows server/VM. Steps and env vars:
-[docs/GITHUB-LIMITS.md](docs/GITHUB-LIMITS.md#paths-for-other-platforms).
-Preview everything first with `setup.ps1 -DryRun`.
+- Hourly scheduled task + watcher backup at T−30 min + on-demand workflow
+  `backup`/`rotate` actions.
+- Archives (+SHA256 sidecars, manifest) go to `C:\PennyDesk\backups` on
+  this machine's persistent disk — or a network/UNC folder you own via
+  `BACKUP_REMOTE`. Newest 10 kept by default.
+- Restore (manual or after reinstalling the machine) is one command and
+  verifies checksums/manifest before writing anything.
+- Honest scope: a backup folder on the *same* disk survives reboots and
+  job ends, but not loss of that disk/host. Point `BACKUP_REMOTE` at a NAS
+  or network share if the host itself must be disposable.
+- Details: [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md).
 
 ## Security posture
 
-- NLA **on** (the original disabled it), firewall scoped to your CIDR at
-  both the AWS security group and Windows Firewall, IMDSv2 required.
-- Secrets via GitHub Secrets → SSM SecureString only; the Tailscale key is
-  passed by environment, never argv; connection info goes to the run
-  summary + a git-ignored local file (`connection.json` is git-ignored now —
-  the original committed a live IP; `connection.example.json` shows the shape).
-- The guest's IAM role can only read its own SSM params and its backup
-  prefix — it cannot provision/replace infrastructure.
+- NLA **on**, firewall scoped to your CIDR, password validated and never
+  shown or stored in files, Tailscale key passed by environment (never
+  argv), connection info only in the run summary + a local state file
+  (never committed), workflow permissions `contents: read`.
 
 ## Tests
 
@@ -100,21 +96,18 @@ Preview everything first with `setup.ps1 -DryRun`.
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 ```
 
-47 assertions: script parsing, RAM ceiling (incl. Job Object execution),
-watcher decisions, password/log-redaction rules, backup→restore round-trip,
-corruption + zip-slip rejection, retention pruning, and a full
-`setup.ps1 -DryRun`. Terraform is checked with `fmt`/`validate` and the
-workflow YAML with a parser (see CHANGELOG for what could not be exercised
-without real AWS credentials).
+46 assertions: script parsing, RAM ceiling (incl. executing a child under
+the Job Object), watcher decisions, secret redaction, backup→restore
+round-trip, corruption + zip-slip rejection, retention pruning, and a
+full `setup.ps1 -DryRun`.
 
 ## Layout
 
 ```
-.github/workflows/penny-rdp.yml   control-plane workflow (provision/backup/recreate/…)
-infra/terraform/                  AWS VM (8 GiB), SG, IAM, SSM, S3 backups, bootstrap
-scripts/setup.ps1                 in-guest desktop setup (RDP/NLA/firewall/user/tasks)
+.github/workflows/penny-rdp.yml   GitHub Actions workflow (self-hosted only)
+scripts/setup.ps1                 desktop setup (RDP/NLA/firewall/user/tasks)
 scripts/ram-limit.ps1             8 GB ceiling: assert + WSL pin + Job Object
-scripts/backup.ps1                archive → S3/local, manifest+sha256, retention
+scripts/backup.ps1                archive → persistent folder, manifest+sha256, retention
 scripts/restore.ps1               verified, traversal-safe restore
 scripts/session-watcher.ps1       T−30 backup / T rotation decisions
 scripts/common.ps1                shared helpers (log redaction etc.)
@@ -122,10 +115,6 @@ tests/Run-Tests.ps1               test suite (no Pester dependency)
 docs/                             SECRETS · BACKUP-RESTORE · GITHUB-LIMITS
 ```
 
-## What changed from the original (summary)
-
-Full list in [CHANGELOG.md](CHANGELOG.md). Headlines: no RDP on
-GitHub-hosted runners, RAM actually enforced, NLA on, firewall scoped,
-passwords validated and never shown/committed, Tailscale key out of argv,
-hard-coded wallpaper URL removed, live `connection.json` no longer
-committed, backups off-VM with restore-on-recreate, and a runnable test suite.
+See [CHANGELOG.md](CHANGELOG.md) for what changed from the original
+GitHub-hosted-runner version — and for the revision that removed every
+cloud provider.

@@ -9,10 +9,10 @@
     age >= (limit - lead), no backup yet  -> backup
     age >= limit                          -> rotate (backup first, then reboot)
 
-  "Rotate" reboots this persistent machine after a verified backup. Creating
-  a brand-new replacement instance is orchestrated externally by the GitHub
-  Actions control-plane workflow (see docs/GITHUB-LIMITS.md): a guest must
-  never hold cloud credentials powerful enough to replace itself.
+  "Rotate" reboots this persistent machine after a verified backup. The
+  machine comes back with the same disk (and the same verified backup in
+  the backup folder), and the runner service resumes with it. The GitHub
+  Actions workflow's "rotate" action does the same on demand.
 
   Actual reboot only happens when PENNY_AUTO_ROTATE=1; otherwise the watcher
   logs that rotation is due. The scheduled task registered by setup.ps1 sets
@@ -157,7 +157,7 @@ function Invoke-SessionWatcher {
         if ($DryRun -or -not $autoRotate) {
             $reason = "disabled (PENNY_AUTO_ROTATE != 1)"
             if ($DryRun) { $reason = "skipped in DryRun" }
-            Write-Host "[PENNY] rotation due. Reboot/recreate is $reason. External recreate can be triggered from GitHub Actions."
+            Write-Host "[PENNY] rotation due. Reboot is $reason. Run the workflow rotate action on demand if needed."
             return [pscustomobject]@{ Action = $action; AgeMinutes = $age; LimitMinutes = $limit; Rebooted = $false }
         }
         $state.rotated_at = $NowUtc.ToString("o")
