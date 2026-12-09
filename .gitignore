@@ -1,29 +1,22 @@
-# Runtime connection info (contains a live host/IP) - never commit.
-# The original repo committed connection.json with a real IP and run id.
-connection.json
-connection.local.json
-*.local.json
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
 
-# Terraform working state / secrets in state
-.terraform/
-build/
-terraform.tfstate
-terraform.tfstate.backup
-*.tfplan
-crash.log
-crash.*.log
+# Python
+__pycache__/
+*.py[cod]
+.venv/
 
-# Local backups + logs
-backups/
-*.zip.sha256.log
-bootstrap.log
-
-# Secrets / local config (defense in depth; real secrets belong in
-# GitHub Secrets / SSM, never in files)
+# Secrets / local config (real values belong in GitHub Secrets)
 .env
-*.pem
-*.key
+.env.*
+!.env.example
 
-# Misc
+# Logs & OS noise
+*.log
 .DS_Store
 Thumbs.db
+
+# Local reference archive from the original project (not part of the repo)
+bwpennydesk-rdp-main.zip

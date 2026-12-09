@@ -1,5 +1,28 @@
 # Changelog
 
+## Pivot — GitHub-hosted runners only (no RDP, no self-hosted, no cloud)
+
+- Audit finding: this repository's history contains **no Node.js/Python/
+  Baileys bot code** (single branch; the original reference archive was
+  an RDP workflow + PowerShell setup). Nothing of the sort was invented
+  or deleted — there was none to preserve.
+- **Deleted**: the self-hosted RDP workflow (`penny-rdp.yml`), all
+  PowerShell RDP/backup/watcher scripts (`scripts/`), RDP docs
+  (`docs/`), the PowerShell test suite, and `connection.example.json`.
+  No `RDP_PASSWORD`, Tailscale-for-RDP, runner registration, AWS, or
+  VM-provisioning configuration remains anywhere in the tree.
+- **Added** `.github/workflows/ci.yml`: GitHub-hosted only
+  (`ubuntu-latest`, 15-min timeout, `contents: read`, no artifacts,
+  PR concurrency cancellation). It validates all workflow YAML and
+  enforces that every job uses a hosted label with a bounded timeout;
+  Node 20 install/test runs only if `package.json` appears, Python
+  3.12 syntax check only if `*.py` files appear. No Windows job is
+  defined because no current code needs Windows.
+- README/REQUIREMENTS rewritten for the hosted-CI project; `.gitignore`
+  now covers Node/Python artifacts and secrets. Verified by actually
+  running the workflow on GitHub-hosted runners (see run log) — not
+  claimed from local parsing alone.
+
 ## Revision — CMD runner registration guide + existing-Tailscale-login detection
 
 - Added `docs/RUNNER-SETUP.md`: complete Administrator-CMD walkthrough

@@ -1,26 +1,21 @@
-# Prerequisites
+# Requirements
 
-## Your Windows machine (the Penny host + runner)
-- Windows 10/11 or Windows Server, PowerShell 5.1+, local admin rights
-- **At most 8 GB RAM** visible to the runner environment — use an 8 GB VM
-  if the physical host has more (the workflow's RAM check enforces this)
-- The GitHub Actions runner agent installed as a Windows service with
-  label `penny-rdp` (registration steps: docs/SECRETS.md)
-- Always-on power/network suitable for a server you log into remotely
-- A persistent backup folder: the machine's own disk
-  (`C:\PennyDesk\backups`, default) or a network/UNC share you own
+## GitHub Actions (the whole runtime)
 
-## GitHub side
-- Secret: `RDP_PASSWORD` (optional: `TS_AUTHKEY`)
-- Optional variables: `RDP_ALLOWED_CIDR` (private/LAN only),
-  `RDP_USER`, `PENNY_TAILSCALE` (`1`/`0`, empty=auto from `TS_AUTHKEY`),
-  `PENNY_SESSION_MINUTES`, `PENNY_AUTO_ROTATE`, `BACKUP_REMOTE`
-  (full table: docs/SECRETS.md)
-- No cloud provider account, no Terraform, no AWS anything
+- GitHub-hosted runners only (`ubuntu-latest` by default in
+  `.github/workflows/ci.yml`). No RDP machine, no VPS, no cloud
+  provider account, no self-hosted runner, no local files.
+- Repository secrets/variables: **none required** by the current CI.
+  Add a secret only when application code (e.g. a bot) truly needs
+  one, and reference it solely via `secrets.*` contexts.
 
-## Optional
-- Tailscale: a tailnet + auth key (`TS_AUTHKEY` secret) to reach the
-  machine without exposing 3389, or rely on the CIDR-scoped firewall rule
+## Per-language (only when that code exists in the repo)
 
-## Local development
-- PowerShell 5.1+ to run `tests/Run-Tests.ps1` (78 assertions, no Pester needed)
+- Node.js 20 (`package.json`; `package-lock.json` enables `npm ci`
+  + cache). Baileys/WhatsApp bots fall under this.
+- Python 3.12 (any `*.py` files get a syntax check).
+
+## Local development (optional)
+
+- Node 20 and/or Python 3.12 to run the same checks locally.
+- Nothing Windows-, RDP-, or Tailscale-specific is required anymore.

@@ -1,157 +1,83 @@
-# BWPennyDesk RDP — GitHub Actions + self-hosted runner
+# Remote-dex — GitHub-hosted CI
 
-A Windows RDP desktop (“Penny”) with a hard **8 GB RAM ceiling**, hourly +
-pre-expiry **backups**, and **rotation/reboot recovery**, driven entirely
-from GitHub Actions. **No cloud provider is used anywhere** — no AWS, no
-Terraform, no S3/SSM.
+All automation in this repository runs on **official GitHub-hosted
+runners**. There is no RDP machine, no VPS/cloud provisioning, and no
+self-hosted runner anywhere in the current project. (Earlier revisions
+built an RDP/self-hosted system; that direction was explicitly
+abandoned — see CHANGELOG.md for the history.)
 
-> **How it runs.** The workflow executes on a **self-hosted Windows runner
-> registered to your existing Windows RDP machine** (labels: `self-hosted`,
-> `Windows`, `X64`). Your machine is the persistent host: it stays on
-> between workflow runs, so the RDP session lives in Windows services,
-> not in a CI job. Jobs only run setup/status/backup/start/stop/restart/
-> maintenance for a few minutes and exit. There is
-> deliberately **no GitHub-hosted fallback**: holding an RDP session on a
-> GitHub-hosted runner would use CI infrastructure as a free VPS, which
-> GitHub's usage rules do not allow (see [docs/GITHUB-LIMITS.md](docs/GITHUB-LIMITS.md)).
+## Current state (audited)
 
-```
-GitHub Actions UI (dispatch: provision / status / backup / start / stop / restart / maintenance)
-        │
-        ▼   runs-on: [self-hosted, Windows, X64]
-┌──────────────────────────────────────────────────────────────┐
-│ Your Windows machine (≤ 8 GB RAM host or VM)                 │
-│  ├─ GitHub runner agent (service)                            │
-│  ├─ scripts/setup.ps1 → RDP + NLA + scoped firewall          │
-│  ├─ C:\PennyData                 (your files)                │
-│  ├─ scheduled tasks: hourly backup + session watcher (5 min) │
-│  └─ C:\PennyDesk\backups         (persistent on this disk)   │
-└──────────────────────────────────────────────────────────────┘
-```
+At the time of this pivot, the repository contains **no application
+code** — no Node.js bot, no Python code, and no Baileys/WhatsApp code
+exists in the tree or in git history (the original reference archive
+contained only an RDP workflow and a PowerShell setup script). This
+README therefore does not invent a bot. What *is* in place is the
+hosted CI that will validate such code the moment it is added, plus
+the policy checks that keep every workflow on hosted runners.
 
-## Quick start (your existing Windows RDP machine as self-hosted runner)
+## Workflow
 
-Prerequisites: a Windows machine/VM with **at most 8 GB RAM** (or an 8 GB
-VM on a larger host), admin rights, PowerShell 5.1+, and internet access
-for Windows Update / Tailscale if used.
+`.github/workflows/ci.yml` (the only workflow):
 
-1. Register a **self-hosted runner** on that Windows machine and install
-   it as a Windows Service so it starts automatically after every reboot:
-   repo *Settings → Actions → Runners → New self-hosted runner* (Windows),
-   then on the machine run the generated `config.cmd`, followed by
-   `.\svc.cmd install` and `.\svc.cmd start`. No custom label is needed —
-   the workflow targets exactly `[self-hosted, Windows, X64]`, which the
-   runner receives by default. Full steps + service verification +
-   troubleshooting: [docs/SECRETS.md](docs/SECRETS.md). Complete
-   CMD-only walkthrough (download, token registration, service +
-   Tailscale autostart, reboot test):
-   [docs/RUNNER-SETUP.md](docs/RUNNER-SETUP.md).
-2. Set the GitHub secret **`RDP_PASSWORD`** (≥12 chars, ≥3 character
-   classes). Optional secret `TS_AUTHKEY` — only needed if the workflow
-   itself should join Tailscale; a machine already signed in to
-   Tailscale on its console needs no key secret. Optional variables:
-   `RDP_ALLOWED_CIDR`, `PENNY_TAILSCALE`, `PENNY_SESSION_MINUTES`,
-   `PENNY_AUTO_ROTATE`, `BACKUP_REMOTE`, `RDP_USER`.
-3. Run workflow **Penny RDP (self-hosted)** with action `provision`.
-   Recommended: also set the `TS_AUTHKEY` secret so access is via
-   Tailscale (next section). Without Tailscale you may only allow a
-   private/LAN CIDR (e.g. `192.168.1.0/24`); a public CIDR is refused.
-4. The run summary shows **IP, port (3389), username, status, RAM cap**.
-   The **password is never printed** — connect with the `RDP_PASSWORD`
-   secret value you set.
-5. Later actions (same workflow): `status` measures and prints the live
-machine state, `backup` backs up now, `start`/`stop` toggle the RDP
-service, `restart` backs up and reboots the machine (runner service
-resumes automatically; Penny comes back with the same disk),
-`maintenance` runs the session-watcher check + backup + status.
+- Triggers: push to `main`, pull requests, manual dispatch.
+- Runner: `ubuntu-latest`, **timeout 15 minutes**, `contents: read`
+  only, no artifacts uploaded (zero storage usage), superseded PR runs
+  are cancelled via concurrency (saves Actions minutes).
+- Steps:
+  1. Parses every workflow YAML and enforces policy: every job's
+     `runs-on` must be a GitHub-hosted label (`ubuntu-latest` /
+     `windows-latest` / `macos-latest`) and every job must set
+     `timeout-minutes ≤ 30`. A self-hosted label fails CI.
+  2. **Node.js** (only if `package.json` exists): Node 20, `npm ci`
+     when a lockfile is present (with npm cache), otherwise
+     `npm install`; runs `npm test` if a test script exists.
+     A Baileys-based bot is just a Node app by this definition —
+     its dependencies install like any other, and its test script
+     is what CI executes.
+  3. **Python** (only if `*.py` files exist): Python 3.12 +
+     `compileall` syntax check.
 
-## Tailscale (recommended remote-access path)
+`windows-latest` is intentionally **not** used: no job in this repo
+currently needs Windows. Add a Windows job only for code that truly
+requires Windows, keeping a short `timeout-minutes`.
 
-Port 3389 is **never exposed to the public Internet** by this project.
-With Tailscale on, Windows Firewall allows 3389 **only from the Tailnet
-range `100.64.0.0/10`** — your other devices join the tailnet and connect
-to this machine's `100.x` address. Setup:
+## Adding application code later
 
-1. In the Tailscale admin console create an **auth key** for this machine
-   (prefer a dedicated key; note its expiry) and store it as the
-   `TS_AUTHKEY` GitHub secret. It is passed via environment, never argv/log.
-2. Leave `PENNY_TAILSCALE` unset (auto: on when a key exists) or set it
-   to `1` to require it. Run `provision`. The summary's live status shows
-   the measured `tailscale_ipv4` and backend state — nothing is invented.
-3. Restrict further with a Tailscale ACL granting only your devices
-   access to this machine on TCP 3389 (example in docs/SECRETS.md).
-4. **Disable**: set variable `PENNY_TAILSCALE=0` and run `provision`
-   again — setup runs `tailscale down` and reapplies the firewall policy
-   (private CIDR only if configured, otherwise no inbound rule).
+- Node/Baileys bot: add `package.json` (+ `package-lock.json` for
+  reproducible `npm ci`), keep secrets out of the tree (below), and
+  CI will install and test it automatically.
+- Python: add `.py` files; add `requirements.txt` handling to the
+  workflow only when the code actually needs third-party packages.
+- Nothing may depend on local files, an RDP machine, or a runner
+  registration — a fresh hosted checkout must be sufficient.
 
-The 6-hour cycle needs no GitHub schedule: local scheduled tasks on the
-machine run the hourly backup and the session watcher (backup at T−30 min,
-backup + reboot at T), even if GitHub is unreachable.
+## Secrets & variables
 
-## The 8 GB RAM ceiling
+**None are currently required** — the repository has no secrets or
+variables configured, and CI needs none. Only add secrets the
+application itself truly needs (for example a bot token), via
+*Settings → Secrets and variables → Actions → Secrets*. Never commit
+credentials, session files, or tokens; never print them in logs
+(GitHub masks secret values automatically).
 
-1. **Host layer**: workflow's first script step runs `ram-limit.ps1`,
-   which refuses to continue if the machine reports more than 8 GB.
-2. **Guest layer**: `setup.ps1` asserts again before configuring anything.
-3. **Workloads**: WSL2 is pinned (`memory=8GB` in `.wslconfig`) and child
-   processes can be confined by a Windows Job Object (`Start-LimitedProcess`).
+## Quota notes
 
-So run the runner inside a VM with 8 GB assigned when your physical host
-has more — the check measures the environment it runs in.
-
-## Backup, rotation, restore
-
-- Hourly scheduled task + watcher backup at T−30 min + on-demand workflow
-  `backup`/`rotate` actions.
-- Archives (+SHA256 sidecars, manifest) go to `C:\PennyDesk\backups` on
-  this machine's persistent disk — or a network/UNC folder you own via
-  `BACKUP_REMOTE`. Newest 10 kept by default.
-- Restore (manual or after reinstalling the machine) is one command and
-  verifies checksums/manifest before writing anything.
-- Honest scope: a backup folder on the *same* disk survives reboots and
-  job ends, but not loss of that disk/host. Point `BACKUP_REMOTE` at a NAS
-  or network share if the host itself must be disposable.
-- Details: [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md).
-
-## Security posture
-
-- NLA **on**; firewall per `scripts/access-policy.ps1` — Tailscale range
-  only, or an explicitly private CIDR, or no inbound rule. The built-in
-  any-source Remote Desktop firewall group is disabled on every setup
-  run, and public CIDRs are refused. Password validated, never shown or
-  stored in files; Tailscale key by environment (never argv); the run
-  summary is built from *live measured* status (`scripts/status.ps1`),
-  and if status cannot be collected the workflow fails instead of
-  printing invented details. Workflow permissions `contents: read`.
-
-## Tests
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
-```
-
-78 assertions: script parsing, RAM ceiling (incl. executing a child under
-the Job Object), watcher decisions, secret redaction, backup→restore
-round-trip, corruption + zip-slip rejection, retention pruning, and a
-full `setup.ps1 -DryRun`.
+Hosted minutes are the only resource used: one short job per push/PR,
+hard-capped at 15 minutes, no artifacts, no scheduled/keep-alive runs,
+no job chaining. Please keep it that way.
 
 ## Layout
 
 ```
-.github/workflows/penny-rdp.yml   GitHub Actions workflow (self-hosted only)
-scripts/access-policy.ps1         Tailscale/private-CIDR/no-rule decision (refuses public 3389)
-scripts/status.ps1                live measured machine status (RAM, service, listener, Tailscale)
-scripts/rdp-service.ps1           TermService start/stop control
-scripts/setup.ps1                 desktop setup (RDP/NLA/firewall/user/tasks)
-scripts/ram-limit.ps1             8 GB ceiling: assert + WSL pin + Job Object
-scripts/backup.ps1                archive → persistent folder, manifest+sha256, retention
-scripts/restore.ps1               verified, traversal-safe restore
-scripts/session-watcher.ps1       T−30 backup / T rotation decisions
-scripts/common.ps1                shared helpers (log redaction etc.)
-tests/Run-Tests.ps1               test suite (no Pester dependency)
-docs/                             SECRETS · BACKUP-RESTORE · GITHUB-LIMITS
+.github/workflows/ci.yml   hosted CI (YAML policy + Node/Python checks)
+README.md                  this file
+REQUIREMENTS.md            what CI needs (nothing local)
+CHANGELOG.md               full history, including the RDP era
 ```
 
-See [CHANGELOG.md](CHANGELOG.md) for what changed from the original
-GitHub-hosted-runner version — and for the revision that removed every
-cloud provider.
+History note: until commit `af5c9b1` this repository was an
+RDP/self-hosted-runner project; a later commit briefly re-added AWS
+provisioning (`fb318bc`), which was then removed again. The git
+history remains available for reference; the working tree is
+hosted-CI only.

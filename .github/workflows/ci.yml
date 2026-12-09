@@ -1,0 +1,97 @@
+name: CI
+
+# GitHub-hosted runners only. No self-hosted runner, no RDP, no VPS,
+# no cloud provisioning anywhere in this repository.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Validate (hosted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate workflow YAML and hosted-runner policy
+        shell: bash
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import glob, yaml
+          files = sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
+          assert files, "no workflow files found"
+          allowed = {"ubuntu-latest", "windows-latest", "macos-latest"}
+          for path in files:
+              with open(path) as fh:
+                  doc = yaml.safe_load(fh)
+              assert isinstance(doc, dict) and doc.get("jobs"), f"{path}: no jobs"
+              for job_name, job in doc["jobs"].items():
+                  runs = job.get("runs-on")
+                  values = runs if isinstance(runs, list) else [runs]
+                  for value in values:
+                      assert str(value) in allowed, (
+                          f"{path} job {job_name}: runs-on={value!r} is not a GitHub-hosted label"
+                      )
+                  timeout = int(job.get("timeout-minutes", 0))
+                  assert 0 < timeout <= 30, (
+                      f"{path} job {job_name}: timeout-minutes must be set and <= 30 (got {timeout})"
+                  )
+              print(f"OK {path}")
+          print("Workflow YAML + hosted-runner policy valid.")
+          PY
+
+      - name: Set up Node.js (only if this repo has a Node app)
+        if: hashFiles('package-lock.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Set up Node.js without lockfile cache
+        if: hashFiles('package.json') != '' && hashFiles('package-lock.json') == ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install and test Node app (if present)
+        if: hashFiles('package.json') != ''
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+          if node -e "const p=require('./package.json');process.exit(p.scripts&&p.scripts.test?0:1)"; then
+            npm test
+          else
+            echo "No test script in package.json; install step only."
+          fi
+
+      - name: Set up Python (only if this repo has Python code)
+        if: hashFiles('**/*.py') != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax-check Python code (if present)
+        if: hashFiles('**/*.py') != ''
+        shell: bash
+        run: |
+          python3 -m compileall -q .
+          echo "Python syntax OK."
